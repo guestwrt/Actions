@@ -164,7 +164,7 @@ jobs:
         ls -lh ../dist/
 
     - name: 上传固件
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v5
       with:
         name: Rax3000m_nand${{ env.FILE_DATE }}
         path: dist/
@@ -174,7 +174,7 @@ jobs:
     # 失败时至少能把日志和当时的配置带回来
     - name: 失败时上传日志
       if: failure()
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v5
       with:
         name: build-log${{ env.FILE_DATE }}
         path: |
