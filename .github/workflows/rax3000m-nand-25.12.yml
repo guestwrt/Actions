@@ -108,50 +108,65 @@ jobs:
           echo "上游提交: $(git log -1 --pretty='%h %s')"
 
       # ------------------------------------------- 关键: 补上游默认关闭的内核符号
-      # 三类符号在 target/linux/*/config-6.12 里默认没开，但我们的软件包需要：
-      #   NET_MEDIATEK_HNAT  → PPE/HNAT 硬件加速框架（kmod-mediatek_hnat 要它，不开卸载不生效）
+      # 三个符号默认没开，但我们的软件包需要：
+      #   NET_MEDIATEK_HNAT  → PPE/HNAT 硬件加速框架（kmod-mediatek_hnat 要它）
       #   NETFILTER_XTABLES  → x_tables.ko
       #   IP_NF_IPTABLES     → ip_tables.ko
-      # 后两个缺了，package/kernel/linux 打包 kmod-nf-ipt 时会直接中断：
+      # 后两个缺了，打包 kmod-nf-ipt 会直接中断：
       #   ERROR: module '.../net/ipv4/netfilter/ip_tables.ko' is missing.
-      #   make[3]: *** [modules/netfilter.mk:62: .../kmod-nf-ipt-6.12.116-r1.apk] Error 1
-      # kmod-nf-ipt 是被依赖链选中的（我们的配置里并没有主动要 iptables），
-      # 与其反查是谁依赖它，不如把内核能力补齐——代价只是两个几十 KB 的模块。
+      #
+      # ⚠️ 上一版只改了 subtarget 那一层（target/linux/mediatek/filogic/config-6.12），
+      #    结果依然失败——因为内核 .config 是 generic → target → subtarget 三层
+      #    合并出来的，别处若有一句 "# CONFIG_X is not set"，会把我们写的 =m 盖掉。
+      #    这次三层一起处理：先删掉所有层的否定式，再在最具体那层写 =m。
       - name: 5. 补齐上游默认关闭的内核符号
         run: |
           set -euo pipefail
           cd openwrt
-          cfg=""
-          for f in target/linux/mediatek/filogic/config-6.12 \
-                   target/linux/mediatek/config-6.12; do
-            if [ -f "$f" ]; then cfg="$f"; break; fi
-          done
-          if [ -z "$cfg" ]; then
-            cfg=$(ls target/linux/mediatek/filogic/config-* 2>/dev/null | tail -n1 || true)
-          fi
-          if [ -z "$cfg" ]; then echo "::error::找不到内核配置文件"; exit 1; fi
-          echo "内核配置文件: $cfg"
 
-          # 符号=取值，用 =m 是为了让 .ko 真的产出（kmod 包要打包这些 .ko）
+          # 符号=取值；=m 是为了让 .ko 真的产出（kmod 包要打包这些 .ko）
           SYMS="CONFIG_NET_MEDIATEK_HNAT=y
           CONFIG_NETFILTER_XTABLES=m
           CONFIG_IP_NF_IPTABLES=m"
 
+          # 内核 config 的三层来源，按"通用 → target → subtarget"排序
+          CFGS=""
+          for f in target/linux/generic/config-6.12 \
+                   target/linux/mediatek/config-6.12 \
+                   target/linux/mediatek/filogic/config-6.12; do
+            if [ -f "$f" ]; then CFGS="$CFGS $f"; fi
+          done
+          if [ -z "$CFGS" ]; then
+            f=$(ls target/linux/mediatek/filogic/config-* 2>/dev/null | tail -n1 || true)
+            if [ -n "$f" ]; then CFGS="$f"; fi
+          fi
+          if [ -z "$CFGS" ]; then echo "::error::找不到内核配置文件"; exit 1; fi
+          echo "参与合并的内核配置:${CFGS}"
+
+          LAST=$(echo "$CFGS" | awk '{print $NF}')
+
           for kv in $SYMS; do
             sym="${kv%%=*}"
-            if grep -q "^# ${sym} is not set$" "$cfg"; then
-              sed -i "s|^# ${sym} is not set$|${kv}|" "$cfg"
-              echo "  改为开启: ${kv}"
-            elif grep -q "^${sym}=" "$cfg"; then
-              echo "  已存在: $(grep -m1 "^${sym}=" "$cfg")  （期望 ${kv}，保持不变）"
+            have=""
+            for f in $CFGS; do
+              # 把这一层里对该符号的否定式删掉，免得合并时盖掉我们的设置
+              sed -i "/^# ${sym} is not set$/d" "$f"
+              cur=$(grep -m1 "^${sym}=" "$f" || true)
+              if [ -n "$cur" ]; then have="$cur"; fi
+            done
+            if [ -n "$have" ]; then
+              echo "  已存在: ${have}"
             else
-              printf '%s\n' "$kv" >> "$cfg"
-              echo "  追加上: ${kv}"
+              printf '%s\n' "$kv" >> "$LAST"
+              echo "  追加到 ${LAST}: ${kv}"
             fi
           done
 
-          echo "==== 结果 ===="
-          grep -nE '^CONFIG_(NET_MEDIATEK_HNAT|NETFILTER_XTABLES|IP_NF_IPTABLES)=' "$cfg" || true
+          echo "==== 各层现状 ===="
+          for f in $CFGS; do
+            echo "--- $f"
+            grep -nE '^CONFIG_(NET_MEDIATEK_HNAT|NETFILTER_XTABLES|IP_NF_IPTABLES)=' "$f" || echo "    (无)"
+          done
 
       - name: 6. 更新 feeds
         run: |
@@ -220,6 +235,40 @@ jobs:
           make defconfig
           cp .config ../config.used
           echo "最终 .config: $(wc -l < .config) 行，已另存为 config.used"
+
+      # 这一步只为"提前失败"：内核 .config 生成的瞬间就能看出符号有没有生效，
+      # 免得等三小时编到打包 kmod 才报 "module ip_tables.ko is missing"。
+      - name: 7b. 预检内核配置
+        run: |
+          set -uo pipefail
+          cd openwrt
+
+          # target/linux/prepare 会下载/解包内核并生成 build_dir/.../linux-*/.config
+          make -j1 target/linux/prepare >/dev/null 2>&1 || true
+
+          KC=$(ls build_dir/target-*/linux-*/linux-*/.config 2>/dev/null | head -n1 || true)
+          if [ -z "$KC" ]; then
+            echo "::warning::没能提前生成内核 .config，跳过预检（编译阶段还会再查一次）"
+            exit 0
+          fi
+
+          echo "==== 内核最终生效值 ===="
+          grep -E '^CONFIG_(NET_MEDIATEK_HNAT|NETFILTER_XTABLES|IP_NF_IPTABLES)=' "$KC" || echo "(三个都没找到)"
+
+          miss=0
+          for sym in CONFIG_NET_MEDIATEK_HNAT CONFIG_NETFILTER_XTABLES CONFIG_IP_NF_IPTABLES; do
+            if ! grep -q "^${sym}=" "$KC"; then
+              echo "::error::内核最终配置里缺少 ${sym}——三层 config 合并后被盖掉了"
+              miss=1
+            fi
+          done
+
+          if [ "$miss" = "1" ]; then
+            echo "::error::先别继续编。说明 nf-ipt 是硬依赖且符号关不掉，"
+            echo "::error::要么再加一层 config 文件处理，要么反过来去掉依赖 nf-ipt 的包。"
+            exit 1
+          fi
+          echo "预检通过：三个符号都进内核了"
 
       # ---------------------------------------------------------------- 校验 A
       - name: 8. 校验 A · 配置层（配置文件里声明的包是否都被解析）
