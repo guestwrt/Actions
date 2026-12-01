@@ -1,4 +1,4 @@
-name: Tvbox
+name: TvboxOSC
 
 on:  
   workflow_dispatch:
