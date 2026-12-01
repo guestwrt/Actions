@@ -12,7 +12,7 @@
 #    5. 构建前后各做一次校验，被丢掉的包会写进报告而不是静默消失
 # =============================================================================
 
-name: ImmortalWrt-25.12-RAX3000M NAND
+name: ImmortalWrt-25.12-RAX3000M
 
 on:
   workflow_dispatch:
@@ -411,7 +411,6 @@ jobs:
           KC=$(ls build_dir/target-*/linux-*/linux-*/.config 2>/dev/null | head -n1 || true)
           if [ -z "$KC" ]; then
             echo "::warning::找不到内核 .config，跳过内核符号核对"
-            echo "HNAT_KERNEL=unknown" >> "$GITHUB_ENV"
             echo "KERNEL_SYMS=unknown" >> "$GITHUB_ENV"
           else
             echo "==== 内核符号最终值 ===="
@@ -426,12 +425,11 @@ jobs:
                 ksym="${ksym} ${sym#CONFIG_}=缺失"
               fi
             done
-            if grep -q '^CONFIG_NET_MEDIATEK_HNAT=y$' "$KC"; then
-              echo "HNAT_KERNEL=yes" >> "$GITHUB_ENV"
-            else
-              echo "::warning::NET_MEDIATEK_HNAT 不是 y，硬件加速可能不生效"
-              echo "HNAT_KERNEL=no" >> "$GITHUB_ENV"
-            fi
+            # HNAT 正常就是 =m，不要按 =y 判失败：
+            # kmod-mediatek_hnat 这个包的内容就是 mtkhnat.ko，只有 =m 才会有 .ko；
+            # 真被设成 =y（编进内核）反而打不出包。缺符号/未开启的告警上面的循环已经报过了。
+            hnat=$(grep -m1 '^CONFIG_NET_MEDIATEK_HNAT=' "$KC" | cut -d= -f2 || true)
+            echo "  [HNAT] CONFIG_NET_MEDIATEK_HNAT=${hnat:-未设置}"
             echo "KERNEL_SYMS=${ksym# }" >> "$GITHUB_ENV"
           fi
 
