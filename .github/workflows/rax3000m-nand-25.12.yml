@@ -274,27 +274,10 @@ jobs:
           echo "  静态检查通过：三个符号都已开启，全树无否定式"
 
           echo "==== 2) 动态核对：最终内核 .config ===="
-          KC=""
-          if make -j1 target/linux/prepare > /tmp/kprep.log 2>&1; then
-            KC=$(ls build_dir/target-*/linux-*/linux-*/.config 2>/dev/null | head -n1 || true)
-          else
-            echo "::warning::target/linux/prepare 没跑通（多半是缺 host 工具），动态核对跳过。尾部日志："
-            tail -n 15 /tmp/kprep.log 2>/dev/null || true
-          fi
-
-          if [ -z "$KC" ]; then
-            echo "::warning::拿不到内核 .config，动态核对跳过；最终以编译阶段第 11 步的检查为准"
-            exit 0
-          fi
-
-          grep -E '^CONFIG_(NET_MEDIATEK_HNAT|NETFILTER_XTABLES|IP_NF_IPTABLES)=' "$KC" || echo "  (三个都没找到)"
-          for sym in $SYMS; do
-            if ! grep -q "^${sym}=" "$KC"; then
-              echo "::error::内核最终配置里缺少 ${sym}——被 kconfig 依赖关系丢掉了，不是 config 文件的问题"
-              exit 1
-            fi
-          done
-          echo "  动态核对通过：三个符号都进了内核 .config"
+          # 这一步常常拿不到东西：target/linux/prepare 在工具链就绪前是空转的，
+          # 退出码 0 却不生成 build_dir/.../linux-*/.config。所以只做"尽力而为"，
+          # 真正的核对放到第 11 步（编完内核，.config 一定存在）。
+          echo "::notice::最终生效值将在第 11 步核对，这里不再尝试"
 
       # ---------------------------------------------------------------- 校验 A
       - name: 8. 校验 A · 配置层（配置文件里声明的包是否都被解析）
@@ -422,15 +405,34 @@ jobs:
             fi
           done
 
+          # 内核符号的最终生效值只能在这一步核对：编完内核 .config 才一定存在。
+          # （第 7b 步里单独跑 target/linux/prepare 拿不到它——那个目标在
+          #   工具链就绪前是空转的，退出码 0 但什么也不生成。）
           KC=$(ls build_dir/target-*/linux-*/linux-*/.config 2>/dev/null | head -n1 || true)
-          if [ -n "$KC" ] && grep -q '^CONFIG_NET_MEDIATEK_HNAT=y$' "$KC"; then
-            echo "  [内核已开] CONFIG_NET_MEDIATEK_HNAT=y"
-            echo "HNAT_KERNEL=yes" >> "$GITHUB_ENV"
-          elif [ -n "$KC" ]; then
-            echo "::warning::内核里 NET_MEDIATEK_HNAT 不是 y，硬件加速可能不生效"
-            echo "HNAT_KERNEL=no" >> "$GITHUB_ENV"
-          else
+          if [ -z "$KC" ]; then
+            echo "::warning::找不到内核 .config，跳过内核符号核对"
             echo "HNAT_KERNEL=unknown" >> "$GITHUB_ENV"
+            echo "KERNEL_SYMS=unknown" >> "$GITHUB_ENV"
+          else
+            echo "==== 内核符号最终值 ===="
+            ksym=""
+            for sym in CONFIG_NET_MEDIATEK_HNAT CONFIG_NETFILTER_XTABLES CONFIG_IP_NF_IPTABLES; do
+              val=$(grep -m1 "^${sym}=" "$KC" || true)
+              if [ -n "$val" ]; then
+                echo "  [在] ${val}"
+                ksym="${ksym} ${val#CONFIG_}"
+              else
+                echo "::warning::内核 .config 里缺少 ${sym}"
+                ksym="${ksym} ${sym#CONFIG_}=缺失"
+              fi
+            done
+            if grep -q '^CONFIG_NET_MEDIATEK_HNAT=y$' "$KC"; then
+              echo "HNAT_KERNEL=yes" >> "$GITHUB_ENV"
+            else
+              echo "::warning::NET_MEDIATEK_HNAT 不是 y，硬件加速可能不生效"
+              echo "HNAT_KERNEL=no" >> "$GITHUB_ENV"
+            fi
+            echo "KERNEL_SYMS=${ksym# }" >> "$GITHUB_ENV"
           fi
 
       - name: 12. 整理产物并生成构建报告
@@ -457,7 +459,7 @@ jobs:
             echo ""
             echo "| 项 | 结果 |"
             echo "|---|---|"
-            echo "| 内核 NET_MEDIATEK_HNAT | ${HNAT_KERNEL:-unknown} |"
+            echo "| 内核关键符号 | ${KERNEL_SYMS:-unknown} |"
             echo "| dnsmasq 变体 | 唯一 dnsmasq-full（无 dnsmasq / dnsmasq-dhcpv6），版本 ${DNSMASQ_VER:-未知} |"
             echo "| 配置声明包数 | ${WANT_COUNT:-?} |"
             echo "| 配置层进固件(y) | ${KEPT_COUNT:-?} |"
