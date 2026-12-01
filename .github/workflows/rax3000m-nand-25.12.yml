@@ -12,7 +12,7 @@
 #    5. 构建前后各做一次校验，被丢掉的包会写进报告而不是静默消失
 # =============================================================================
 
-name: Build ImmortalWrt · RAX3000M NAND
+name: ImmortalWrt25.12 · RAX3000M NAND
 
 on:
   workflow_dispatch:
