@@ -12,7 +12,7 @@
 #    5. 构建前后各做一次校验，被丢掉的包会写进报告而不是静默消失
 # =============================================================================
 
-name: ImmortalWrt25.12 · RAX3000M NAND
+name: ImmortalWrt-25.12-RAX3000M NAND
 
 on:
   workflow_dispatch:
@@ -107,10 +107,17 @@ jobs:
           echo "COMMIT=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
           echo "上游提交: $(git log -1 --pretty='%h %s')"
 
-      # ------------------------------------------------- 关键: MTK HNAT 内核符号
-      # 上游 defconfig 只打开了软件包 kmod-mediatek_hnat，
-      # 内核里的 PPE/HNAT 框架默认关闭，不开这一行硬件加速不会生效。
-      - name: 5. 打开 MTK HNAT / PPE 内核符号
+      # ------------------------------------------- 关键: 补上游默认关闭的内核符号
+      # 三类符号在 target/linux/*/config-6.12 里默认没开，但我们的软件包需要：
+      #   NET_MEDIATEK_HNAT  → PPE/HNAT 硬件加速框架（kmod-mediatek_hnat 要它，不开卸载不生效）
+      #   NETFILTER_XTABLES  → x_tables.ko
+      #   IP_NF_IPTABLES     → ip_tables.ko
+      # 后两个缺了，package/kernel/linux 打包 kmod-nf-ipt 时会直接中断：
+      #   ERROR: module '.../net/ipv4/netfilter/ip_tables.ko' is missing.
+      #   make[3]: *** [modules/netfilter.mk:62: .../kmod-nf-ipt-6.12.116-r1.apk] Error 1
+      # kmod-nf-ipt 是被依赖链选中的（我们的配置里并没有主动要 iptables），
+      # 与其反查是谁依赖它，不如把内核能力补齐——代价只是两个几十 KB 的模块。
+      - name: 5. 补齐上游默认关闭的内核符号
         run: |
           set -euo pipefail
           cd openwrt
@@ -125,16 +132,26 @@ jobs:
           if [ -z "$cfg" ]; then echo "::error::找不到内核配置文件"; exit 1; fi
           echo "内核配置文件: $cfg"
 
-          if grep -q '^# CONFIG_NET_MEDIATEK_HNAT is not set$' "$cfg"; then
-            sed -i 's/^# CONFIG_NET_MEDIATEK_HNAT is not set$/CONFIG_NET_MEDIATEK_HNAT=y/' "$cfg"
-            echo "已把 CONFIG_NET_MEDIATEK_HNAT 从关闭改为 y"
-          elif ! grep -q '^CONFIG_NET_MEDIATEK_HNAT=y$' "$cfg"; then
-            printf '\nCONFIG_NET_MEDIATEK_HNAT=y\n' >> "$cfg"
-            echo "已追加 CONFIG_NET_MEDIATEK_HNAT=y"
-          else
-            echo "上游已开启 CONFIG_NET_MEDIATEK_HNAT=y，保持不变"
-          fi
-          grep -n 'CONFIG_NET_MEDIATEK_HNAT' "$cfg"
+          # 符号=取值，用 =m 是为了让 .ko 真的产出（kmod 包要打包这些 .ko）
+          SYMS="CONFIG_NET_MEDIATEK_HNAT=y
+          CONFIG_NETFILTER_XTABLES=m
+          CONFIG_IP_NF_IPTABLES=m"
+
+          for kv in $SYMS; do
+            sym="${kv%%=*}"
+            if grep -q "^# ${sym} is not set$" "$cfg"; then
+              sed -i "s|^# ${sym} is not set$|${kv}|" "$cfg"
+              echo "  改为开启: ${kv}"
+            elif grep -q "^${sym}=" "$cfg"; then
+              echo "  已存在: $(grep -m1 "^${sym}=" "$cfg")  （期望 ${kv}，保持不变）"
+            else
+              printf '%s\n' "$kv" >> "$cfg"
+              echo "  追加上: ${kv}"
+            fi
+          done
+
+          echo "==== 结果 ===="
+          grep -nE '^CONFIG_(NET_MEDIATEK_HNAT|NETFILTER_XTABLES|IP_NF_IPTABLES)=' "$cfg" || true
 
       - name: 6. 更新 feeds
         run: |
@@ -225,20 +242,24 @@ jobs:
           grep -E '^CONFIG_PACKAGE_[A-Za-z0-9_.+-]+=y$' "$CFG" \
             | sed -e 's/^CONFIG_PACKAGE_//' -e 's/=y$//' | sort -u > /tmp/want.txt || true
 
-          total=0; kept=0; lost=0; : > /tmp/lost.txt
+          total=0; kept=0; lost=0; onlym=0; : > /tmp/lost.txt
           while IFS= read -r pkg; do
             if [ -z "$pkg" ]; then continue; fi
             total=$((total+1))
             if grep -q "^CONFIG_PACKAGE_${pkg}=y$" .config; then
               kept=$((kept+1))
+            elif grep -q "^CONFIG_PACKAGE_${pkg}=m$" .config; then
+              # =m 只编译成 .ipk，不会装进固件，等于没要
+              onlym=$((onlym+1)); printf '  [仅编译] %s (=m，不会进固件)\n' "$pkg"; echo "$pkg (=m)" >> /tmp/lost.txt
             else
-              lost=$((lost+1)); printf '  [丢失] %s\n' "$pkg"; echo "$pkg" >> /tmp/lost.txt
+              lost=$((lost+1)); printf '  [未解析] %s\n' "$pkg"; echo "$pkg" >> /tmp/lost.txt
             fi
           done < /tmp/want.txt
 
-          echo "==== 配置声明 ${total} 个包 / 保留 ${kept} / 未解析 ${lost} ===="
+          echo "==== 配置声明 ${total} 个包 / 进固件 ${kept} / 仅编译 ${onlym} / 未解析 ${lost} ===="
           echo "WANT_COUNT=${total}" >> "$GITHUB_ENV"
           echo "KEPT_COUNT=${kept}" >> "$GITHUB_ENV"
+          echo "ONLY_M_COUNT=${onlym}" >> "$GITHUB_ENV"
           echo "LOST_COUNT=${lost}" >> "$GITHUB_ENV"
 
           for pkg in luci-theme-argon htop dropbear kmod-mediatek_hnat kmod-usb-net-rndis apk-openssl; do
@@ -247,7 +268,10 @@ jobs:
             fi
           done
           if [ "$lost" -gt 0 ]; then
-            echo "::warning::有 ${lost} 个包未被解析（多为依赖不满足），详见构建报告"
+            echo "::warning::有 ${lost} 个包未被解析（多为依赖不满足或符号不存在），详见构建报告"
+          fi
+          if [ "$onlym" -gt 0 ]; then
+            echo "::warning::有 ${onlym} 个包只编成 =m，不会进固件"
           fi
 
       - name: 9. 下载源码包
@@ -361,7 +385,8 @@ jobs:
             echo "| 内核 NET_MEDIATEK_HNAT | ${HNAT_KERNEL:-unknown} |"
             echo "| dnsmasq 变体 | 唯一 dnsmasq-full（无 dnsmasq / dnsmasq-dhcpv6），版本 ${DNSMASQ_VER:-未知} |"
             echo "| 配置声明包数 | ${WANT_COUNT:-?} |"
-            echo "| 配置层保留 | ${KEPT_COUNT:-?} |"
+            echo "| 配置层进固件(y) | ${KEPT_COUNT:-?} |"
+            echo "| 配置层仅编译(m) | ${ONLY_M_COUNT:-0} |"
             echo "| 配置层未解析 | ${LOST_COUNT:-?} |"
             echo "| 固件内包数量 | ${TOTAL_PKGS:-?} |"
             echo ""
@@ -371,7 +396,7 @@ jobs:
             ls -lh ../dist
             echo '```'
             echo ""
-            echo "## 配置里声明但未解析的包（多为依赖不满足，属正常）"
+            echo "## 配置里声明但没进固件的包（未解析 / 仅编译 =m）"
             echo ""
             if [ -s /tmp/lost.txt ]; then sed 's/^/- /' /tmp/lost.txt; else echo "无"; fi
             echo ""
@@ -389,7 +414,7 @@ jobs:
           cat ../build-report.md
 
       - name: 13. 上传产物
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: immortalwrt-rax3000m-nand-${{ github.run_number }}
           path: |
@@ -400,7 +425,7 @@ jobs:
 
       - name: 14. 失败时上传日志
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: build-log-${{ github.run_number }}
           path: |
