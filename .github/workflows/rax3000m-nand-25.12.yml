@@ -76,7 +76,7 @@ jobs:
 
     steps:
       - name: 1. 检出本仓库（含配置文件）
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: 2. 释放磁盘空间
         uses: jlumbroso/free-disk-space@main
@@ -491,7 +491,7 @@ jobs:
           cat ../build-report.md
 
       - name: 13. 上传产物
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v6
         with:
           name: immortalwrt-rax3000m-nand-${{ github.run_number }}
           path: |
@@ -502,7 +502,7 @@ jobs:
 
       - name: 14. 失败时上传日志
         if: failure()
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v6
         with:
           name: build-log-${{ github.run_number }}
           path: |
@@ -513,7 +513,7 @@ jobs:
 
       - name: 15. 发布 Release
         if: github.event_name == 'push' || inputs.release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: "${{ github.ref_type == 'tag' && github.ref_name || format('build-{0}-nand', github.run_number) }}"
           name: "RAX3000M NAND ${{ github.ref_type == 'tag' && github.ref_name || format('build #{0}', github.run_number) }}"
