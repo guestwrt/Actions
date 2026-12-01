@@ -9,7 +9,7 @@
 #   两者合并后 make defconfig
 #=================================================
 
-name: 编译 Rax3000m_nand 固件
+name: hanwckf Rax3000m_nand 21.02
 
 on:
   workflow_dispatch:
