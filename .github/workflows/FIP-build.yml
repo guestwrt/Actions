@@ -7,7 +7,7 @@
 # This file is part of the project bl-mt798x-dhcpd
 # You may not use, copy, modify or distribute this file except in compliance with the license agreement.
 #
-name: FIP Build
+name: Uboot(FIP+BL2) Build
 
 on:
   repository_dispatch:
