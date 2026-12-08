@@ -1,11 +1,9 @@
-# TVBoxOSC
+# 项目说明
 
-![Build](https://shields.io/github/actions/workflow/status/o0HalfLife0o/TVBoxOSC/test.yml?branch=master&logo=github&label=Build)
-[![Channel](https://img.shields.io/badge/Follow-Telegram-blue.svg?logo=telegram)](https://t.me/TVBoxOSC)
-[![Download](https://img.shields.io/github/v/release/o0HalfLife0o/TVBoxOSC?color=orange&logoColor=orange&label=Download&logo=DocuSign)](https://github.com/o0HalfLife0o/TVBoxOSC/releases/latest) 
-[![Total](https://shields.io/github/downloads/o0HalfLife0o/TVBoxOSC/total?logo=Bookmeter&label=Counts&logoColor=yellow&color=yellow)](https://github.com/o0HalfLife0o/TVBoxOSC/releases)
+本项目基于 GitHub Actions 构建，主要包含以下自动化编译任务：
+- 路由器固件编译：
+<br> [hanwckf/immortalwrt-mt798x](https://github.com/hanwckf/immortalwrt-mt798x) (21.02)
+<br>[chasey-dev/immortalwrt-mt798x-rebase](https://github.com/chasey-dev/immortalwrt-mt798x-rebase) (25.12)
+<br>注意：目前仅适配 CMCC RAX3000M (Nand 版)
 
-## Credits
-This repo relies on the following third-party projects:
-- [CatVodTVOfficial/TVBoxOSC](https://github.com/CatVodTVOfficial/TVBoxOSC)
-- [q215613905/TVBoxOS](https://github.com/q215613905/TVBoxOS) (Updated: 3b45c9d9657a7feb1fdaa5afdab66847dd5fc436)
+- 应用编译： [q215613905/TVBoxOS](https://github.com/q215613905/TVBoxOS)
