@@ -422,11 +422,6 @@ jobs:
             echo "- 配置文件: \`${CONFIG_FILE}\` (${CFG_MODE:-?})"
             echo "- 时间: $(date '+%Y-%m-%d %H:%M:%S %Z')"
             echo ""
-            echo "## 产物"
-            echo ""
-            echo '```'
-            ls -lh ../dist
-            echo '```'
           } > ../build-report.md
           cat ../build-report.md
 
