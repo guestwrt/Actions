@@ -9,7 +9,7 @@
 #   两者合并后 make defconfig
 #=================================================
 
-name: hanwckf Rax3000m_nand 21.02
+name: Hanwckf-21.02-Rax3000M
 
 on:
   workflow_dispatch:
