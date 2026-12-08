@@ -1,0 +1,463 @@
+# =============================================================================
+#  ImmortalWrt · CMCC RAX3000M (MT7981) 精简固件构建（产物含 NAND/eMMC 两套镜像）
+#  源码: chasey-dev/immortalwrt-mt798x-rebase (ImmortalWrt 25.12 + MTK OpenWrt Feeds 补丁)
+#
+#  配置文件在 configs/rax3000m-25.12.config，改插件只改那个文件，不用动本工作流。
+#
+#  设计原则:
+#    1. 不 fork 上游，运行时匿名浅克隆，不改上游源码树（只打一处内核配置）
+#    2. 只用一台设备: cmcc_rax3000m（该树已合并 NAND/eMMC，产物含两套 DTB）
+#    3. 保留: Argon 主题 / htop / 手机 USB 共享 / IPv6 / SSH / MTK HNAT(PPE) / apk
+#    4. 删除: UPnP、ebtables、tcpdump、EQOS 等默认但无用的插件
+#       注意: wireless-tools 必须保留 —— mtwifi-cfg 运行时会 exec iwpriv
+#       (kicklow 弱信号剔除 / assocthres 关联门限 / ApCli 中继自动重连 / 芯片温度)，
+#       删了这些无线功能会静默失效，与 21.02/25.12 版本无关
+#    5. 构建前后各做校验：关键包缺失/变体冲突会终止构建，未解析包在第 8 步日志以 [未解析] 提示
+# =============================================================================
+
+name: ImmortalWrt-25.12-RAX3000M
+
+on:
+  workflow_dispatch:
+    inputs:
+      config_file:
+        description: '配置文件路径（仓库内相对路径）'
+        required: true
+        default: 'configs/rax3000m-25.12.config'
+      source_branch:
+        description: '上游分支'
+        required: true
+        default: '25.12'
+      device:
+        description: '设备 profile（25.12 树为 cmcc_rax3000m）'
+        required: true
+        default: 'cmcc_rax3000m'
+      extra_packages:
+        description: '额外软件包，空格分隔（临时加成，不写进配置文件）'
+        required: false
+        default: ''
+      verbose:
+        description: '详细日志 V=s（更慢，排错用）'
+        type: boolean
+        default: false
+      release:
+        description: '构建成功后创建 Release'
+        type: boolean
+        default: true
+  push:
+    tags:
+      - 'v*'
+  schedule:
+    - cron: '0 18 * * 5'   # 每周六 02:00 (UTC+8) 跟随上游重建
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-rax3000m
+  cancel-in-progress: false
+
+env:
+  TZ: Asia/Shanghai
+  UPSTREAM_REPO: chasey-dev/immortalwrt-mt798x-rebase
+  UPSTREAM_BRANCH: ${{ github.event.inputs.source_branch || '25.12' }}
+  DEVICE: ${{ github.event.inputs.device || 'cmcc_rax3000m' }}
+  CONFIG_FILE: ${{ github.event.inputs.config_file || 'configs/rax3000m-25.12.config' }}
+  EXTRA_PACKAGES: ${{ github.event.inputs.extra_packages || '' }}
+  VERBOSE: ${{ github.event.inputs.verbose || 'false' }}
+  BASE_DEFCONFIG: defconfig/mt7981-ax3000.config
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: 编译 cmcc_rax3000m
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+
+    steps:
+      - name: 1. 检出本仓库（含配置文件）
+        uses: actions/checkout@v6
+
+      - name: 2. 释放磁盘空间
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: false
+
+      - name: 3. 安装编译依赖
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get -y install \
+            build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
+            gettext git libncurses-dev libssl-dev libelf-dev \
+            python3-setuptools python3-pip rsync unzip zlib1g-dev file wget curl ccache
+
+      - name: 4. 浅克隆上游源码
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "${UPSTREAM_BRANCH}" \
+            "https://github.com/${UPSTREAM_REPO}.git" openwrt
+          cd openwrt
+          echo "COMMIT=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          echo "上游提交: $(git log -1 --pretty='%h %s')"
+
+      # ------------------------------------------- 关键: 打开上游默认关闭的 HNAT 内核符号
+      #   NET_MEDIADK_HNAT → PPE/HNAT 硬件加速框架（kmod-mediatek_hnat 要它）
+      # 注：NETFILTER_XTABLES 已是 filogic config-6.12 默认(=m)，无需再写；
+      #     IP_NF_IPTABLES 只在保留 kmod-nft-compat 时才需要，本配置已关掉它
+      #     （实测 kmod-nf-ipt 不进固件），故两者都属冗余，不再强开。
+      # 内核 .config 由 generic → target → subtarget 三层合并，任一层留一句
+      # "# CONFIG_X is not set" 都会盖掉我们的值，故三层都要处理。
+      - name: 5. 补齐上游默认关闭的内核符号
+        run: |
+          set -euo pipefail
+          cd openwrt
+
+          # 打开 HNAT 框架符号（本树用 =y 实测可正常出包）
+          SYMS="CONFIG_NET_MEDIADK_HNAT=y"
+
+          # 内核 config 的三层来源，按"通用 → target → subtarget"排序
+          CFGS=""
+          for f in target/linux/generic/config-6.12 \
+                   target/linux/mediatek/config-6.12 \
+                   target/linux/mediatek/filogic/config-6.12; do
+            if [ -f "$f" ]; then CFGS="$CFGS $f"; fi
+          done
+          if [ -z "$CFGS" ]; then
+            f=$(ls target/linux/mediatek/filogic/config-* 2>/dev/null | tail -n1 || true)
+            if [ -n "$f" ]; then CFGS="$f"; fi
+          fi
+          if [ -z "$CFGS" ]; then echo "::error::找不到内核配置文件"; exit 1; fi
+          echo "参与合并的内核配置:${CFGS}"
+
+          LAST=$(echo "$CFGS" | awk '{print $NF}')
+
+          for kv in $SYMS; do
+            sym="${kv%%=*}"
+            have=""
+            for f in $CFGS; do
+              # 把这一层里对该符号的否定式删掉，免得合并时盖掉我们的设置
+              sed -i "/^# ${sym} is not set$/d" "$f"
+              cur=$(grep -m1 "^${sym}=" "$f" || true)
+              if [ -n "$cur" ]; then have="$cur"; fi
+            done
+            if [ -n "$have" ]; then
+              echo "  已存在: ${have}"
+            else
+              printf '%s\n' "$kv" >> "$LAST"
+              echo "  追加到 ${LAST}: ${kv}"
+            fi
+          done
+
+          echo "==== 各层现状 ===="
+          for f in $CFGS; do
+            echo "--- $f"
+            grep -nE '^CONFIG_NET_MEDIADK_HNAT=' "$f" || echo "    (无)"
+          done
+
+      - name: 6. 更新 feeds
+        run: |
+          set -euo pipefail
+          cd openwrt
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      # ---------------------------------------------------------------- 配置
+      - name: 7. 应用配置文件，生成 .config
+        run: |
+          set -euo pipefail
+          cd openwrt
+          CFG="${GITHUB_WORKSPACE}/${CONFIG_FILE}"
+          if [ ! -f "$CFG" ]; then echo "::error::找不到配置文件 ${CONFIG_FILE}"; exit 1; fi
+          echo "配置文件: ${CONFIG_FILE}（$(grep -cv '^\s*$' "$CFG") 行非空）"
+
+          if grep -q '^CONFIG_TARGET_mediatek=y$' "$CFG"; then
+            # ---------- 模式 B: 整份当完整 .config ----------
+            echo "::notice::检测到 CONFIG_TARGET_mediatek=y，按【完整 .config】使用"
+            cp "$CFG" .config
+            echo "CFG_MODE=完整 .config" >> "$GITHUB_ENV"
+          else
+            # ---------- 模式 A: 上游 defconfig + 增量 ----------
+            echo "::notice::按【增量配置】使用：上游 ${BASE_DEFCONFIG} + ${CONFIG_FILE}"
+            grep -v '^CONFIG_TARGET_DEVICE_' "${BASE_DEFCONFIG}" > .config
+            printf 'CONFIG_TARGET_DEVICE_mediatek_filogic_DEVICE_%s=y\n' "$DEVICE" >> .config
+            printf 'CONFIG_TARGET_DEVICE_PACKAGES_mediatek_filogic_DEVICE_%s=""\n' "$DEVICE" >> .config
+            cat "$CFG" >> .config
+            echo "CFG_MODE=增量配置" >> "$GITHUB_ENV"
+          fi
+
+          # 额外软件包（Run workflow 时手填，优先级最高，不写回配置文件）
+          for p in ${EXTRA_PACKAGES}; do
+            echo "CONFIG_PACKAGE_${p}=y" >> .config
+          done
+
+          # ---- rootfs 覆盖层：默认中文 / Argon / 主机名 / 硬件卸载 ----
+          mkdir -p files/etc/uci-defaults
+          cat > files/etc/uci-defaults/99-rax3000m-defaults <<'EOF'
+          #!/bin/sh
+          uci -q set luci.main.lang='zh_cn'
+          uci -q set luci.main.mediaurlbase='/luci-static/argon'
+          uci -q set system.@system[0].hostname='RAX3000M'
+          uci -q set system.@system[0].timezone='CST-8'
+          uci -q set system.@system[0].zonename='Asia/Shanghai'
+          uci -q commit luci
+          uci -q commit system
+          exit 0
+          EOF
+
+          cat > files/etc/uci-defaults/98-flow-offload <<'EOF'
+          #!/bin/sh
+          # 打开 nftables flowtable 软件/硬件卸载，MTK PPE(HNAT) 才会真正接管转发
+          uci -q set firewall.@defaults[0].flow_offloading='1'
+          uci -q set firewall.@defaults[0].flow_offloading_hw='1'
+          uci -q commit firewall
+          exit 0
+          EOF
+
+          chmod +x files/etc/uci-defaults/99-rax3000m-defaults \
+                   files/etc/uci-defaults/98-flow-offload
+          echo "rootfs 覆盖层:"; find files -type f
+
+          # ---- 展开配置 ----
+          make defconfig
+          cp .config ../config.used
+          echo "最终 .config: $(wc -l < .config) 行，已另存为 config.used"
+
+      # 只为"提前失败"：静态检查输入侧内核符号是否自洽（秒级、必跑）。
+      # 最终生效值的核对放到第 11 步（编完内核 .config 才一定存在）。
+      - name: 7b. 预检内核符号
+        run: |
+          set -uo pipefail
+          cd openwrt
+
+          MYCFG=target/linux/mediatek/filogic/config-6.12
+          SYMS="CONFIG_NET_MEDIADK_HNAT"
+
+          echo "==== 静态检查：输入侧 ===="
+          miss=0
+          for sym in $SYMS; do
+            if grep -q "^${sym}=" "$MYCFG" 2>/dev/null; then
+              echo "  [已开启] $(grep -m1 "^${sym}=" "$MYCFG")"
+            else
+              echo "::error::${MYCFG} 里没有 ${sym}，第 5 步没生效？"
+              miss=1
+            fi
+            # 全树再扫一遍否定式：只要别处还留着一句 is not set，合并时就可能盖掉
+            bad=$(grep -rln "^# ${sym} is not set$" target/linux --include='config-*' 2>/dev/null || true)
+            if [ -n "$bad" ]; then
+              echo "::error::以下文件仍把 ${sym} 关着，会盖掉我们的设置："
+              echo "$bad" | sed 's/^/    /'
+              miss=1
+            fi
+          done
+          if [ "$miss" = "1" ]; then
+            echo "::error::静态检查未通过，先修配置再编，别浪费三小时"
+            exit 1
+          fi
+          echo "  静态检查通过：HNAT 符号已开启，全树无否定式"
+
+      # ---------------------------------------------------------------- 校验 A
+      - name: 8. 校验 A · 配置层（配置文件里声明的包是否都被解析）
+        run: |
+          set -uo pipefail
+          cd openwrt
+          CFG="${GITHUB_WORKSPACE}/${CONFIG_FILE}"
+
+          echo "==== 设备选择 ===="
+          grep -E "^CONFIG_TARGET_DEVICE_mediatek_filogic_DEVICE_${DEVICE}=y" .config \
+            || { echo "::error::设备 ${DEVICE} 未被选中"; exit 1; }
+
+          echo "==== 包管理器 ===="
+          grep -E '^CONFIG_(USE_APK|PACKAGE_(opkg|apk-openssl|apk-mbedtls))=' .config || echo " (未显式出现)"
+
+          echo "==== 内核 HNAT 符号 ===="
+          grep -H 'CONFIG_NET_MEDIADK_HNAT' target/linux/mediatek/filogic/config-* || true
+
+          # 配置文件里每一条 CONFIG_PACKAGE_xxx=y 都视为“我要它”，逐条核对
+          grep -E '^CONFIG_PACKAGE_[A-Za-z0-9_.+-]+=y$' "$CFG" \
+            | sed -e 's/^CONFIG_PACKAGE_//' -e 's/=y$//' | sort -u > /tmp/want.txt || true
+
+          total=0; kept=0; lost=0; onlym=0
+          while IFS= read -r pkg; do
+            if [ -z "$pkg" ]; then continue; fi
+            total=$((total+1))
+            if grep -q "^CONFIG_PACKAGE_${pkg}=y$" .config; then
+              kept=$((kept+1))
+            elif grep -q "^CONFIG_PACKAGE_${pkg}=m$" .config; then
+              # =m 只编译成 .ipk，不会装进固件，等于没要
+              onlym=$((onlym+1)); printf '  [仅编译] %s (=m，不会进固件)\n' "$pkg"
+            else
+              lost=$((lost+1)); printf '  [未解析] %s\n' "$pkg"
+            fi
+          done < /tmp/want.txt
+
+          echo "==== 配置声明 ${total} 个包 / 进固件 ${kept} / 仅编译 ${onlym} / 未解析 ${lost} ===="
+
+          for pkg in luci-theme-argon htop dropbear kmod-mediatek_hnat kmod-usb-net-rndis apk-openssl; do
+            if ! grep -q "^CONFIG_PACKAGE_${pkg}=y$" .config; then
+              echo "::error::关键包 ${pkg} 未保留，终止构建"; exit 1
+            fi
+          done
+          if [ "$lost" -gt 0 ]; then
+            echo "::warning::有 ${lost} 个包未被解析（多为依赖不满足或符号不存在），详见本步上方 [未解析] 行"
+          fi
+          if [ "$onlym" -gt 0 ]; then
+            echo "::warning::有 ${onlym} 个包只编成 =m，不会进固件"
+          fi
+
+      - name: 9. 下载源码包
+        run: |
+          set -uo pipefail
+          cd openwrt
+          ok=0
+          for i in 1 2 3; do
+            echo "----- make download 第 ${i} 次 -----"
+            if make -j"$(nproc)" download; then ok=1; break; fi
+            sleep 15
+          done
+          if [ "$ok" != "1" ]; then echo "::error::源码包下载失败"; exit 1; fi
+
+      - name: 10. 编译固件
+        run: |
+          set -euo pipefail
+          cd openwrt
+          if [ "$VERBOSE" = "true" ]; then
+            make -j1 V=s 2>&1 | tee build.log
+          else
+            if ! make -j"$(nproc)" 2>&1 | tee build.log; then
+              echo "::warning::并行编译失败，降级 -j1 V=s 重试"
+              make -j1 V=s 2>&1 | tee -a build.log
+            fi
+          fi
+
+      - name: 11. 校验 B · 产物层
+        run: |
+          set -uo pipefail
+          cd openwrt
+          OUT=bin/targets/mediatek/filogic
+          ls -lh "$OUT" || { echo "::error::没有产物目录"; exit 1; }
+
+          echo "==== 镜像 ===="
+          ls -1 "$OUT"/*"${DEVICE}"* 2>/dev/null || { echo "::error::没有 ${DEVICE} 镜像"; exit 1; }
+
+          MANIFEST=$(ls "$OUT"/*.manifest 2>/dev/null | head -n1 || true)
+          echo "==== manifest: ${MANIFEST:-无} ===="
+          if [ -z "$MANIFEST" ]; then
+            echo "::error::没有找到 .manifest，无法确认 dnsmasq 变体"; exit 1
+          fi
+
+          # 只取第一列（包名），按完整名字精确比较：
+          # 兼容 "名字 - 版本" 与 "Package: 名字" 两种写法
+          sed -e 's/^Package:[[:space:]]*//' "$MANIFEST" | awk '{print $1}' | sort -u > /tmp/mf-pkgs.txt
+
+          # ---------- 断言：dnsmasq 变体必须唯一且是 full ----------
+          # dnsmasq / dnsmasq-dhcpv6 / dnsmasq-full 是同一份源码的三个 BUILD_VARIANT，
+          # 共用同一个 /usr/sbin/dnsmasq 和同一份 conffiles，同时出现即为冲突。
+          # 本固件选用 full 变体，以拿到 --nftset / DNSSEC / conntrack 能力。
+          if ! grep -qx 'dnsmasq-full' /tmp/mf-pkgs.txt; then
+            echo "::error::固件清单里没有 dnsmasq-full（nftset/DNSSEC 能力不可用）"; exit 1
+          fi
+          for bad in dnsmasq dnsmasq-dhcpv6; do
+            if grep -qx "$bad" /tmp/mf-pkgs.txt; then
+              echo "::error::固件清单里同时出现 ${bad}，与 dnsmasq-full 冲突（同一 /usr/sbin/dnsmasq、同一份 conffiles）"; exit 1
+            fi
+          done
+          echo "  [变体唯一] dnsmasq-full 在，dnsmasq / dnsmasq-dhcpv6 都不在"
+
+          for pkg in luci-theme-argon htop dropbear odhcp6c kmod-usb-net-rndis \
+                     luci-app-package-manager kmod-mediatek_hnat luci-app-turboacc-mtk apk-openssl; do
+            if grep -qx "$pkg" /tmp/mf-pkgs.txt; then
+              echo "  [在固件内] $pkg"
+            else
+              echo "::warning::固件内缺少 $pkg"
+            fi
+          done
+
+          # 内核符号的最终生效值只能在这一步核对：编完内核 .config 才一定存在。
+          KC=$(ls build_dir/target-*/linux-*/linux-*/.config 2>/dev/null | head -n1 || true)
+          if [ -z "$KC" ]; then
+            echo "::warning::找不到内核 .config，跳过内核符号核对"
+          else
+            echo "==== 内核符号最终值 ===="
+            for sym in CONFIG_NET_MEDIADK_HNAT; do
+              val=$(grep -m1 "^${sym}=" "$KC" || true)
+              if [ -n "$val" ]; then
+                echo "  [在] ${val}"
+              else
+                echo "::warning::内核 .config 里缺少 ${sym}"
+              fi
+            done
+            # 本树 step 5 用 =y 打开 HNAT，实测能正常出包；这里只报最终取值。
+            # 若解析成缺失/未开启，上面的循环已发过 ::warning::。
+            hnat=$(grep -m1 '^CONFIG_NET_MEDIADK_HNAT=' "$KC" | cut -d= -f2 || true)
+            echo "  [HNAT] CONFIG_NET_MEDIADK_HNAT=${hnat:-未设置}"
+          fi
+
+      - name: 12. 整理产物并生成构建报告
+        run: |
+          set -uo pipefail
+          cd openwrt
+          OUT=bin/targets/mediatek/filogic
+          mkdir -p ../dist
+          cp -v "$OUT"/*.manifest "$OUT"/sha256sums "$OUT"/profiles.json "$OUT"/config.buildinfo ../dist/ 2>/dev/null || true
+          cp -v "$OUT"/*"${DEVICE}"* ../dist/ 2>/dev/null || true
+          cp -v ../config.used ../dist/config.used 2>/dev/null || true
+          ls -lh ../dist
+
+          {
+            echo "# RAX3000M 构建报告"
+            echo ""
+            echo "- 运行: [#${{ github.run_number }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})"
+            echo "- 上游: ${UPSTREAM_REPO} @ ${UPSTREAM_BRANCH} (${COMMIT:-unknown})"
+            echo "- 设备: ${DEVICE}"
+            echo "- 配置文件: \`${CONFIG_FILE}\` (${CFG_MODE:-?})"
+            echo "- 时间: $(date '+%Y-%m-%d %H:%M:%S %Z')"
+            echo ""
+            echo "## 产物"
+            echo ""
+            echo '```'
+            ls -lh ../dist
+            echo '```'
+          } > ../build-report.md
+          cat ../build-report.md
+
+      - name: 13. 上传产物
+        uses: actions/upload-artifact@v6
+        with:
+          name: immortalwrt-rax3000m-${{ github.run_number }}
+          path: |
+            dist/
+            build-report.md
+          retention-days: 15
+          if-no-files-found: error
+
+      - name: 14. 失败时上传日志
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: build-log-${{ github.run_number }}
+          path: |
+            openwrt/build.log
+            openwrt/.config
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: 15. 发布 Release
+        if: github.event_name == 'push' || inputs.release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: "${{ github.ref_type == 'tag' && github.ref_name || format('build-{0}', github.run_number) }}"
+          name: "RAX3000M ${{ github.ref_type == 'tag' && github.ref_name || format('build #{0}', github.run_number) }}"
+          body_path: build-report.md
+          files: |
+            dist/*
+          fail_on_unmatched_files: false

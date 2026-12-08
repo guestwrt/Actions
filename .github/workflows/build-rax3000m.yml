@@ -1,0 +1,184 @@
+#=================================================
+# 编译 CMCC RAX3000M（NAND）固件
+# 源码: hanwckf/immortalwrt-mt798x @ openwrt-21.02
+#       （MT7981 闭源 mt_wifi 驱动 + MTK HNAT）
+#
+# 配置方式: 增量配置
+#   底  = 上游 defconfig/mt7981-ax3000.config（含 MTK 闭源无线全部符号 + 全机型）
+#   增量 = configs/21.02.config（只写"和上游默认不一样"的部分）
+#   两者合并后 make defconfig
+#=================================================
+
+name: hanwckf Rax3000m_nand 21.02
+
+on:
+  workflow_dispatch:
+    inputs:
+      config_file:
+        description: '配置文件（仓库内相对路径）'
+        required: true
+        default: 'configs/21.02.config'
+  repository_dispatch:
+
+permissions:
+  contents: read
+
+# 同一分支同时只跑一个构建，避免重复触发抢 runner 和磁盘
+concurrency:
+  group: build-rax3000m-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  BASE_DEFCONFIG: defconfig/mt7981-ax3000.config
+  CONFIG_FILE: ${{ github.event.inputs.config_file || 'configs/21.02.config' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+
+    steps:
+    - name: 检出仓库（带 configs/）
+      uses: actions/checkout@v6
+
+    # 时间戳必须早写：产物名要用它，编译失败时也能看出是哪次构建
+    - name: 记录时间戳
+      run: echo "FILE_DATE=_$(date +%Y%m%d%H%M)" >> "$GITHUB_ENV"
+
+    # ubuntu-22.04 的 runner 只剩十几 GB，OpenWrt 全量编译要 25GB 以上，
+    # 不清理很容易编到一半 No space left on device
+    - name: 释放磁盘空间
+      uses: jlumbroso/free-disk-space@main
+      with:
+        tool-cache: false
+        android: true
+        dotnet: true
+        haskell: true
+        large-packages: true
+        docker-images: true
+        swap-storage: false
+
+    - name: 初始化编译环境
+      env:
+        DEBIAN_FRONTEND: noninteractive
+      run: |
+        sudo bash -c 'bash <(curl -sL https://build-scripts.immortalwrt.eu.org/init_build_environment.sh)'
+        sudo timedatectl set-timezone 'Asia/Shanghai'
+        df -h /
+
+    - name: 下载源码
+      env:
+        REPO_URL: https://github.com/hanwckf/immortalwrt-mt798x
+        REPO_BRANCH: openwrt-21.02
+      run: |
+        git clone --depth 1 "$REPO_URL" -b "$REPO_BRANCH" openwrt
+        cd openwrt
+        git log -1 --pretty='上游提交: %h %s'
+
+        # 以前这里还把源码树自己当 feed 写进 feeds.conf.default，
+        # 那是错的（feeds 需要 luci/applications 这种结构），已删除。
+        # 需要第三方 feed 时照这个格式加，例如：
+        #   echo "src-git helloworld https://github.com/fw876/helloworld.git" >> feeds.conf.default
+
+    - name: 更新安装 feeds
+      working-directory: ./openwrt
+      run: |
+        ./scripts/feeds update -a
+        ./scripts/feeds install -a
+
+    - name: 合并配置（上游 defconfig + 增量）
+      run: |
+        CFG="$GITHUB_WORKSPACE/${CONFIG_FILE}"
+        if [ ! -f "$CFG" ]; then
+          echo "::error::找不到配置文件 ${CONFIG_FILE}"
+          exit 1
+        fi
+
+        cd openwrt
+        if [ ! -f "$BASE_DEFCONFIG" ]; then
+          echo "::error::上游没有 ${BASE_DEFCONFIG}，接口变了，请检查"
+          exit 1
+        fi
+
+        # 1) 取上游 defconfig 作底，去掉所有机型行
+        #    兼容 21.02 的 CONFIG_TARGET_mediatek_mt7981_DEVICE_xxx
+        #    和 25.12 的 CONFIG_TARGET_DEVICE_mediatek_filogic_DEVICE_xxx 两种写法
+        grep -v -E '^CONFIG_TARGET_.*DEVICE_' "$BASE_DEFCONFIG" > .config
+
+        # 2) 追加增量配置（机型行也在里面）
+        echo "" >> .config
+        cat "$CFG" >> .config
+
+        # 3) 收敛
+        make defconfig
+
+        echo "==== 生效的机型 ===="
+        grep -E '^CONFIG_TARGET_(mediatek|mediatek_mt7981)=|^CONFIG_TARGET_mediatek_mt7981_DEVICE_.*=y|^CONFIG_TARGET_PROFILE=' .config
+        echo "==== 关键包 ===="
+        grep -E '^CONFIG_PACKAGE_(dnsmasq-full|opkg|kmod-mt_wifi|kmod-mediatek_hnat|luci-theme-argon|htop)=' .config
+
+    - name: 下载软件包
+      working-directory: ./openwrt
+      run: |
+        # 21.02 老源码里的下载地址失效很常见，单个包 404 不该让整个任务挂掉
+        ok=0
+        for i in 1 2 3; do
+          echo "----- make download 第 ${i} 次 -----"
+          if make -j"$(nproc)" download; then ok=1; break; fi
+          sleep 15
+        done
+        [ "$ok" = "1" ] || echo "::warning::有软件包没下载成功，编译阶段可能失败"
+
+        # 清掉 0 字节/半截的包，避免编译时才报校验失败
+        find dl -size -1024c -exec ls -l {} \;
+        find dl -size -1024c -exec rm -f {} \;
+
+    - name: 多线程编译
+      working-directory: ./openwrt
+      run: |
+        # 并行失败时降级单线程 + 详细日志重来一次，方便定位是哪个包挂了
+        if ! make -j"$(nproc)" 2>&1 | tee build.log; then
+          echo "::warning::并行编译失败，改用 -j1 V=s 重试以获取可读日志"
+          make -j1 V=s 2>&1 | tee -a build.log
+        fi
+        ls -lh bin/targets/mediatek/*/
+
+    # 只挑出要发布的那一个镜像，放到干净的 dist/ 目录，
+    # 这样 artifact 里不会夹带 initramfs、kmod 包、manifest 等东西
+    - name: 收集固件
+      working-directory: ./openwrt
+      run: |
+        FW="immortalwrt-mediatek-mt7981-cmcc_rax3000m-squashfs-sysupgrade.bin"
+        SRC="bin/targets/mediatek/mt7981/${FW}"
+
+        if [ ! -f "$SRC" ]; then
+          echo "::error::没有找到 ${FW}"
+          echo "==== 实际产物如下，请按实际文件名改 FW ===="
+          ls -lh bin/targets/mediatek/mt7981/ 2>/dev/null || echo "(目录不存在，编译可能没产出镜像)"
+          exit 1
+        fi
+
+        mkdir -p ../dist
+        cp -v "$SRC" ../dist/
+        echo "==== 待上传 ===="
+        ls -lh ../dist/
+
+    - name: 上传固件
+      uses: actions/upload-artifact@v6
+      with:
+        name: Rax3000m_nand${{ env.FILE_DATE }}
+        path: dist/
+        if-no-files-found: error
+        retention-days: 15
+
+    # 失败时至少能把日志和当时的配置带回来
+    - name: 失败时上传日志
+      if: failure()
+      uses: actions/upload-artifact@v6
+      with:
+        name: build-log${{ env.FILE_DATE }}
+        path: |
+          openwrt/build.log
+          openwrt/.config
+        if-no-files-found: ignore
+        retention-days: 7
