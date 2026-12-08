@@ -1,4 +1,4 @@
-name: TvboxOSC
+name: q215613905-TvboxOSC
 
 on:  
   workflow_dispatch:
