@@ -112,18 +112,15 @@ jobs:
 
       # ------------------------------------------- 关键: 打开上游默认关闭的 HNAT 内核符号
       #   NET_MEDIADK_HNAT → PPE/HNAT 硬件加速框架（kmod-mediatek_hnat 要它）
-      # 注：NETFILTER_XTABLES 已是 filogic config-6.12 默认(=m)，无需再写；
-      #     IP_NF_IPTABLES 只在保留 kmod-nft-compat 时才需要，本配置已关掉它
-      #     （实测 kmod-nf-ipt 不进固件），故两者都属冗余，不再强开。
-      # 内核 .config 由 generic → target → subtarget 三层合并，任一层留一句
-      # "# CONFIG_X is not set" 都会盖掉我们的值，故三层都要处理。
+      #   必须以模块 (=m) 方式编译，避免直接编入内核 (=y) 与 kmod-mediatek_hnat 产生
+      #   钩子初始化时序冲突，导致 PPPoE 拨号建流时内核空指针崩溃重启。
       - name: 5. 补齐上游默认关闭的内核符号
         run: |
           set -euo pipefail
           cd openwrt
 
-          # 打开 HNAT 框架符号（本树用 =y 实测可正常出包）
-          SYMS="CONFIG_NET_MEDIADK_HNAT=y"
+          # 打开 HNAT 框架符号（以 =m 模块编译，确保与 kmod-mediatek_hnat 加载时序一致）
+          SYMS="CONFIG_NET_MEDIADK_HNAT=m"
 
           # 内核 config 的三层来源，按"通用 → target → subtarget"排序
           CFGS=""
@@ -200,7 +197,7 @@ jobs:
             echo "CONFIG_PACKAGE_${p}=y" >> .config
           done
 
-          # ---- rootfs 覆盖层：默认中文 / Argon / 主机名 / 硬件卸载 ----
+          # ---- rootfs 覆盖层：默认中文 / Argon / 主机名 / 软件卸载 ----
           mkdir -p files/etc/uci-defaults
           cat > files/etc/uci-defaults/99-rax3000m-defaults <<'EOF'
           #!/bin/sh
@@ -216,9 +213,9 @@ jobs:
 
           cat > files/etc/uci-defaults/98-flow-offload <<'EOF'
           #!/bin/sh
-          # 打开 nftables flowtable 软件/硬件卸载，MTK PPE(HNAT) 才会真正接管转发
+          # 默认开启软件流量分载，硬件分载设为 0 避免首次 PPPoE 拨号异常；稳定后可在网页手动开启
           uci -q set firewall.@defaults[0].flow_offloading='1'
-          uci -q set firewall.@defaults[0].flow_offloading_hw='1'
+          uci -q set firewall.@defaults[0].flow_offloading_hw='0'
           uci -q commit firewall
           exit 0
           EOF
@@ -396,8 +393,6 @@ jobs:
                 echo "::warning::内核 .config 里缺少 ${sym}"
               fi
             done
-            # 本树 step 5 用 =y 打开 HNAT，实测能正常出包；这里只报最终取值。
-            # 若解析成缺失/未开启，上面的循环已发过 ::warning::。
             hnat=$(grep -m1 '^CONFIG_NET_MEDIADK_HNAT=' "$KC" | cut -d= -f2 || true)
             echo "  [HNAT] CONFIG_NET_MEDIADK_HNAT=${hnat:-未设置}"
           fi
