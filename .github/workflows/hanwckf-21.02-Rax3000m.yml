@@ -75,10 +75,10 @@ jobs:
         cd openwrt
         git log -1 --pretty='上游提交: %h %s'
 
-        # 以前这里还把源码树自己当 feed 写进 feeds.conf.default，
-        # 那是错的（feeds 需要 luci/applications 这种结构），已删除。
-        # 需要第三方 feed 时照这个格式加，例如：
-        #   echo "src-git helloworld https://github.com/fw876/helloworld.git" >> feeds.conf.default
+        # 克隆 luci-app-adguardhome-lite 并提取插件目录到 package/
+        git clone --depth 1 https://github.com /tmp/agh-lite
+        cp -r /tmp/agh-lite/src/luci-app-adguardhome-lite package/
+        rm -rf /tmp/agh-lite
 
     - name: 更新安装 feeds
       working-directory: ./openwrt
