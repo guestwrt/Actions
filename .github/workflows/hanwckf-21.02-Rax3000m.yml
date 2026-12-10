@@ -19,10 +19,6 @@ on:
         required: true
         default: 'configs/21.02.config'
   repository_dispatch:
-  # 推 v* tag 时自动构建并发布 Release
-  push:
-    tags:
-      - 'v*'
 
 permissions:
   contents: write
