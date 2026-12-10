@@ -76,7 +76,7 @@ jobs:
         git log -1 --pretty='上游提交: %h %s'
 
         # 克隆 luci-app-adguardhome-lite 并提取插件目录到 package/
-        git clone --depth 1 https://github.com /tmp/agh-lite
+        git clone --depth 1 https://github.com/Ozero-top/luci-app-adguardhome-lite.git /tmp/agh-lite
         cp -r /tmp/agh-lite/src/luci-app-adguardhome-lite package/
         rm -rf /tmp/agh-lite
 
@@ -181,23 +181,6 @@ jobs:
         path: dist/
         if-no-files-found: error
         retention-days: 15
-
-    # 没有定时任务：所有触发方式（手动/tag/repo_dispatch）构建成功都发版
-    - name: 发布 Release
-      uses: softprops/action-gh-release@v3
-      with:
-        # 手动/仓库派发触发运行在分支上，没有可推断的 tag，用时间戳生成
-        tag_name: auto${{ env.FILE_DATE }}
-        files: dist/
-        generate_release_notes: true
-        # 构建报告：仅显示机型与默认 IP
-        body: |
-          ## 固件信息
-
-          | 项目 | 内容 |
-          |------|------|
-          | 机型 | CMCC RAX3000M（NAND） |
-          | 默认 IP | 192.168.3.1 |
 
     # 失败时至少能把日志和当时的配置带回来
     - name: 失败时上传日志
