@@ -19,9 +19,13 @@ on:
         required: true
         default: 'configs/21.02.config'
   repository_dispatch:
+  # 推 v* tag 时自动构建并发布 Release
+  push:
+    tags:
+      - 'v*'
 
 permissions:
-  contents: read
+  contents: write
 
 # 同一分支同时只跑一个构建，避免重复触发抢 runner 和磁盘
 concurrency:
@@ -115,7 +119,7 @@ jobs:
         echo "==== 生效的机型 ===="
         grep -E '^CONFIG_TARGET_(mediatek|mediatek_mt7981)=|^CONFIG_TARGET_mediatek_mt7981_DEVICE_.*=y|^CONFIG_TARGET_PROFILE=' .config
         echo "==== 关键包 ===="
-        grep -E '^CONFIG_PACKAGE_(dnsmasq-full|opkg|kmod-mt_wifi|kmod-mediatek_hnat|luci-theme-argon|htop)=' .config
+        grep -E '^CONFIG_PACKAGE_(dnsmasq-full|opkg|kmod-mt_wifi|kmod-mediatek_hnat|luci-theme-argon|htop|curl)=' .config
 
     - name: 下载软件包
       working-directory: ./openwrt
@@ -170,6 +174,15 @@ jobs:
         path: dist/
         if-no-files-found: error
         retention-days: 15
+
+    # 没有定时任务：所有触发方式（手动/tag/repo_dispatch）构建成功都发版
+    - name: 发布 Release
+      uses: softprops/action-gh-release@v2
+      with:
+        # 手动/仓库派发触发运行在分支上，没有可推断的 tag，用时间戳生成
+        tag_name: auto${{ env.FILE_DATE }}
+        files: dist/
+        generate_release_notes: true
 
     # 失败时至少能把日志和当时的配置带回来
     - name: 失败时上传日志
