@@ -53,8 +53,6 @@ env:
   CONFIG_FILE: ${{ github.event.inputs.config_file || 'configs/rax3000m-25.12.config' }}
   ENABLE_OPENCLASH: ${{ github.event.inputs.openclash || 'false' }}
   OPENCLASH_FEED: 'src-git openclash https://github.com/vernesong/OpenClash.git;master'
-  CCACHE_DIR: $HOME/.ccache
-  CCACHE_MAXSIZE: 5G
   TZ: Asia/Shanghai
 
 jobs:
@@ -84,7 +82,7 @@ jobs:
             build-essential clang flex bison g++ gawk \
             gcc-multilib g++-multilib gettext git \
             libncurses-dev libssl-dev libelf-dev \
-            python3-setuptools rsync unzip zlib1g-dev file wget curl ccache
+            python3-setuptools rsync unzip zlib1g-dev file wget curl
 
       - name: 浅克隆上游源码
         run: |
@@ -94,14 +92,6 @@ jobs:
           echo "COMMIT=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
           echo "上游: $(git log -1 --pretty='%h %s')"
 
-      - name: 恢复 ccache
-        uses: actions/cache@v5
-        with:
-          path: ~/.ccache
-          key: ccache-${{ env.SOURCE_BRANCH }}-${{ github.run_id }}
-          restore-keys: |
-            ccache-${{ env.SOURCE_BRANCH }}-
-
       - name: 恢复源码下载缓存 dl
         uses: actions/cache@v5
         with:
@@ -109,14 +99,6 @@ jobs:
           key: dl-${{ env.SOURCE_BRANCH }}
           restore-keys: |
             dl-${{ env.SOURCE_BRANCH }}
-
-      - name: 配置 ccache 容量
-        run: |
-          ccache --max-size="${CCACHE_MAXSIZE}" || true
-          ccache --set-config=sloppiness=include_file,locale,file_stat_matches,time_macros || true
-          ccache --set-config=run_clear_inactive=no || true
-          ccache -s || true            # 恢复后历史累计（仅看日志）
-          ccache -z || true            # 清零：使编译后的统计只反映本次构建
 
       - name: 更新 feeds
         run: |
@@ -169,10 +151,6 @@ jobs:
           echo "VERSION_NUMBER=${VERSION_NUMBER}" >> "$GITHUB_ENV"
           [ -n "${VERSION_NUMBER}" ] || echo "::warning::未能从源码解析出 VERSION_NUMBER，Release 的版本号将为空"
 
-          # 启用 ccache：注意 CONFIG_CCACHE 位于 if DEVEL 块内，必须同时开 DEVEL，
-          # 否则 make defconfig 会整块丢弃（典型「子项被父 if 门控、需连父项一起开」）。
-          printf 'CONFIG_DEVEL=y\nCONFIG_CCACHE=y\nCONFIG_CCACHE_DIR="%s"\n' "$HOME/.ccache" >> .config
-
           # 展开依赖
           make defconfig
 
@@ -193,8 +171,6 @@ jobs:
               echo "::warning::ruby 未解析进固件（部分 OpenClash 脚本会用到，确认是否必需）"
             echo "OpenClash 关键依赖已全部进入固件"
           fi
-          # ccache 生效性校验：若 DEVEL 门控没生效，CONFIG_CCACHE 会被 defconfig 丢弃
-          grep -q '^CONFIG_CCACHE=y$' .config || echo "::warning::CONFIG_CCACHE 未出现在 .config，本次编译可能没用上 ccache"
 
           cp .config "${GITHUB_WORKSPACE}/config.final"
           echo "最终 .config: $(wc -l < .config) 行"
@@ -242,17 +218,6 @@ jobs:
           set -euo pipefail
           cd openwrt
           make -j"$(nproc)" 2>&1 | tee build.log
-
-      - name: ccache 命中率写入 Summary
-        if: always()
-        run: |
-          {
-            echo "## 🧊 ccache 本次构建命中情况"
-            echo ""
-            echo '```text'
-            ccache --show-stats 2>&1 || ccache -s 2>&1 || echo "ccache 统计不可用（可能未启用）"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: 校验产物
         run: |
