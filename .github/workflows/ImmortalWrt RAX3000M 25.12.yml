@@ -26,13 +26,9 @@ on:
         required: true
         default: 'configs/rax3000m-25.12.config'
       openclash:
-        description: '一键集成 OpenClash（自动添加 vernesong/OpenClash feed 并注入依赖）'
+        description: '集成 OpenClash'
         type: boolean
         default: false
-      router_mirror:
-        description: '软件源：默认清华源；官方填： https://downloads.immortalwrt.org '
-        required: false
-        default: 'https://mirrors.tuna.tsinghua.edu.cn/immortalwrt'
       release:
         description: '构建成功后发布 Release'
         type: boolean
@@ -56,7 +52,6 @@ env:
   BASE_DEFCONFIG: defconfig/mt7981-ax3000.config
   CONFIG_FILE: ${{ github.event.inputs.config_file || 'configs/rax3000m-25.12.config' }}
   ENABLE_OPENCLASH: ${{ github.event.inputs.openclash || 'false' }}
-  ROUTER_MIRROR: ${{ github.event.inputs.router_mirror || 'https://mirrors.tuna.tsinghua.edu.cn/immortalwrt' }}
   OPENCLASH_FEED: 'src-git openclash https://github.com/vernesong/OpenClash.git;master'
   CCACHE_DIR: $HOME/.ccache
   CCACHE_MAXSIZE: 5G
@@ -100,7 +95,7 @@ jobs:
           echo "上游: $(git log -1 --pretty='%h %s')"
 
       - name: 恢复 ccache
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/.ccache
           key: ccache-${{ env.SOURCE_BRANCH }}-${{ github.run_id }}
@@ -108,17 +103,17 @@ jobs:
             ccache-${{ env.SOURCE_BRANCH }}-
 
       - name: 恢复源码下载缓存 dl
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: openwrt/dl
-          key: dl-${{ env.SOURCE_BRANCH }}-${{ github.run_id }}
+          key: dl-${{ env.SOURCE_BRANCH }}
           restore-keys: |
-            dl-${{ env.SOURCE_BRANCH }}-
+            dl-${{ env.SOURCE_BRANCH }}
 
       - name: 配置 ccache 容量
         run: |
           ccache --max-size="${CCACHE_MAXSIZE}" || true
-          ccache --set-config=sloppiness=include_file,locale,file_stat_matches || true
+          ccache --set-config=sloppiness=include_file,locale,file_stat_matches,time_macros || true
           ccache --set-config=run_clear_inactive=no || true
           ccache -s || true            # 恢复后历史累计（仅看日志）
           ccache -z || true            # 清零：使编译后的统计只反映本次构建
@@ -166,32 +161,16 @@ jobs:
             echo "已注入 OpenClash 配置块"
           fi
 
-          # 运行期软件源（路由器 apk update 用的就是它，与 feeds.conf 无关）。
-          # VERSION_NUMBER 随源码自动取：优先 .config 覆盖，其次 include/version.mk 默认。
+          # 固件版本号：仅供 Release 正文显示。运行期软件源不再覆盖（已移除 CONFIG_VERSION_REPO），
+          #   固件将沿用源码 version.mk 的官方默认源。优先 .config 覆盖，其次 include/version.mk 默认。
           VN_CFG="$(sed -n 's/^CONFIG_VERSION_NUMBER="\([^"]*\)"$/\1/p' .config | head -1 || true)"
           VN_DEF="$(grep '^VERSION_NUMBER:=$(if $(VERSION_NUMBER)' include/version.mk | sed -E 's/.*,([A-Za-z0-9._-]+)\)/\1/' | head -1 || true)"
           VERSION_NUMBER="${VN_CFG:-$VN_DEF}"
           echo "VERSION_NUMBER=${VERSION_NUMBER}" >> "$GITHUB_ENV"
-          if [ -z "${VERSION_NUMBER}" ]; then
-            echo "::warning::未能从源码解析出 VERSION_NUMBER，跳过源拼接（固件将沿用 version.mk 默认）"
-          fi
-          if [ -n "${ROUTER_MIRROR}" ] && [ -n "${VERSION_NUMBER}" ]; then
-            case "${ROUTER_MIRROR}" in
-              */releases/*) VERSION_REPO="${ROUTER_MIRROR}" ;;                       # 完整仓库URL，原样用
-              *) VERSION_REPO="${ROUTER_MIRROR%/}/releases/${VERSION_NUMBER}" ;;    # 镜像根，按版本自动补
-            esac
-            REPO_VER="${VERSION_REPO#*/releases/}"; REPO_VER="${REPO_VER%%/*}"
-            [ "${REPO_VER}" = "${VERSION_NUMBER}" ] || \
-              echo "::warning::镜像版本段(${REPO_VER}) 与固件 VERSION_NUMBER(${VERSION_NUMBER}) 不一致，apk update 可能 404"
-            # VERSION_* 被包在 if CONFIG_VERSIONOPT 里，不开启则 make defconfig 会整块丢弃这些行
-            printf 'CONFIG_VERSIONOPT=y\n' >> .config
-            printf 'CONFIG_VERSION_REPO="%s"\n' "${VERSION_REPO}" >> .config
-            echo "运行期源: ${VERSION_REPO}"
-            echo "VERSION_REPO=${VERSION_REPO}" >> "$GITHUB_ENV"
-          fi
+          [ -n "${VERSION_NUMBER}" ] || echo "::warning::未能从源码解析出 VERSION_NUMBER，Release 的版本号将为空"
 
           # 启用 ccache：注意 CONFIG_CCACHE 位于 if DEVEL 块内，必须同时开 DEVEL，
-          # 否则 make defconfig 会整块丢弃（与 VERSIONOPT/VERSION_REPO 同类门控问题）。
+          # 否则 make defconfig 会整块丢弃（典型「子项被父 if 门控、需连父项一起开」）。
           printf 'CONFIG_DEVEL=y\nCONFIG_CCACHE=y\nCONFIG_CCACHE_DIR="%s"\n' "$HOME/.ccache" >> .config
 
           # 展开依赖
@@ -213,10 +192,6 @@ jobs:
             grep -q '^CONFIG_PACKAGE_ruby=y$' .config || \
               echo "::warning::ruby 未解析进固件（部分 OpenClash 脚本会用到，确认是否必需）"
             echo "OpenClash 关键依赖已全部进入固件"
-          fi
-          # 运行期源覆盖应保留下来
-          if [ -n "${ROUTER_MIRROR}" ] && [ -n "${VERSION_NUMBER}" ]; then
-            grep -q '^CONFIG_VERSION_REPO=' .config || echo "::warning::CONFIG_VERSION_REPO 未出现在 .config，运行期源可能未生效"
           fi
           # ccache 生效性校验：若 DEVEL 门控没生效，CONFIG_CCACHE 会被 defconfig 丢弃
           grep -q '^CONFIG_CCACHE=y$' .config || echo "::warning::CONFIG_CCACHE 未出现在 .config，本次编译可能没用上 ccache"
