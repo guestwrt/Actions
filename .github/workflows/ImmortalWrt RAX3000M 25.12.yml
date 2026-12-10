@@ -1,0 +1,309 @@
+# =============================================================================
+#  CMCC RAX3000M (MT7981) ImmortalWrt 固件编译
+#  源码: https://github.com/chasey-dev/immortalwrt-mt798x-rebase
+#  方式: 增量配置（上游 defconfig + 本仓库 config 叠加）
+#
+#  使用步骤:
+#    1. 把增量配置放到仓库 configs/rax3000m.config（同目录自带一份带注释模板）
+#    2. 推送到 GitHub，手动触发本 Actions（或打 tag）
+#    3. 产物在 Releases / Artifacts 中下载
+#
+#  注意: 上游 defconfig/mt7981-ax3000.config 已含全部 MTK 无线符号，
+#        增量配置只写"与默认不同"的部分。
+# =============================================================================
+
+name: ImmortalWrt RAX3000M 25.12
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: '上游分支 (如 25.12)'
+        required: true
+        default: '25.12'
+      config_file:
+        description: '增量配置文件（仓库内相对路径）'
+        required: true
+        default: 'configs/rax3000m.config'
+      extra_packages:
+        description: '临时追加包（空格分隔，不写回配置文件）'
+        required: false
+        default: ''
+      openclash:
+        description: '一键集成 OpenClash（自动添加 vernesong/OpenClash feed 并注入依赖）'
+        type: boolean
+        default: false
+      router_mirror:
+        description: '运行期软件源【镜像根】，留版本由工作流按真实 VERSION_NUMBER 自动补 /releases/<版本>。默认清华；官方填 https://downloads.immortalwrt.org 。也可直接填含 /releases/ 的完整仓库URL(会校验版本是否一致)'
+        required: false
+        default: 'https://mirrors.tuna.tsinghua.edu.cn/immortalwrt'
+      verbose:
+        description: '详细日志 (V=s，排错用，更慢)'
+        type: boolean
+        default: false
+      release:
+        description: '构建成功后发布 Release'
+        type: boolean
+        default: true
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  # 固件构建耗时长，勿自动取消进行中的任务（定时+手触重叠时避免误杀）
+  cancel-in-progress: false
+
+env:
+  SOURCE_REPO: chasey-dev/immortalwrt-mt798x-rebase
+  SOURCE_BRANCH: ${{ github.event.inputs.branch || '25.12' }}
+  DEVICE: cmcc_rax3000m
+  BASE_DEFCONFIG: defconfig/mt7981-ax3000.config
+  CONFIG_FILE: ${{ github.event.inputs.config_file || 'configs/rax3000m.config' }}
+  EXTRA_PACKAGES: ${{ github.event.inputs.extra_packages || '' }}
+  ENABLE_OPENCLASH: ${{ github.event.inputs.openclash || 'false' }}
+  ROUTER_MIRROR: ${{ github.event.inputs.router_mirror || 'https://mirrors.tuna.tsinghua.edu.cn/immortalwrt' }}
+  OPENCLASH_FEED: 'src-git openclash https://github.com/vernesong/OpenClash.git;master'
+  VERBOSE: ${{ github.event.inputs.verbose || 'false' }}
+  TZ: Asia/Shanghai
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - name: 检出本仓库
+        uses: actions/checkout@v5
+
+      - name: 释放磁盘空间
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: false
+
+      - name: 安装编译依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get -y install \
+            build-essential clang flex bison g++ gawk \
+            gcc-multilib g++-multilib gettext git \
+            libncurses-dev libssl-dev libelf-dev \
+            python3-setuptools rsync unzip zlib1g-dev file wget curl ccache
+
+      - name: 浅克隆上游源码
+        run: |
+          git clone --depth 1 --branch "${SOURCE_BRANCH}" \
+            "https://github.com/${SOURCE_REPO}.git" openwrt
+          cd openwrt
+          echo "COMMIT=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          echo "上游: $(git log -1 --pretty='%h %s')"
+
+      - name: 更新 feeds
+        run: |
+          cd openwrt
+          # scripts/feeds 读 feeds.conf；缺失则从 .default 生成。
+          [ -f feeds.conf ] || cp feeds.conf.default feeds.conf
+          # 一键 OpenClash：本仓库 feeds.conf.default 的源里没有 luci-app-openclash，
+          # 必须先追加 vernesong/OpenClash feed，否则后面 =y 会 [未解析]、编不进。
+          if [ "${ENABLE_OPENCLASH}" = "true" ]; then
+            grep -q 'vernesong/OpenClash' feeds.conf || printf '%s\n' "${OPENCLASH_FEED}" >> feeds.conf
+            echo "已添加 OpenClash feed"
+          fi
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: 生成 .config（增量模式）
+        run: |
+          set -euo pipefail
+          cd openwrt
+
+          CFG="${GITHUB_WORKSPACE}/${CONFIG_FILE}"
+          if [ ! -f "$CFG" ]; then
+            echo "::error::找不到 ${CONFIG_FILE}"
+            exit 1
+          fi
+          echo "使用增量配置: ${CONFIG_FILE}"
+
+          # 以 defconfig 为底，删掉机型行（防止多机型冲突）
+          grep -v '^CONFIG_TARGET_DEVICE_' "${BASE_DEFCONFIG}" > .config
+          # 追加目标机型
+          printf 'CONFIG_TARGET_DEVICE_mediatek_filogic_DEVICE_%s=y\n' "$DEVICE" >> .config
+          printf 'CONFIG_TARGET_DEVICE_PACKAGES_mediatek_filogic_DEVICE_%s=""\n' "$DEVICE" >> .config
+
+          # 叠加增量配置
+          cat "$CFG" >> .config
+
+          # 追加临时包
+          if [ -n "${EXTRA_PACKAGES}" ]; then
+            for p in ${EXTRA_PACKAGES}; do
+              echo "CONFIG_PACKAGE_${p}=y" >> .config
+            done
+          fi
+
+          # 一键 OpenClash：注入本体 + 依赖（依据 OpenClash Makefile 与 init 源码核查）。
+          #   含 kmod-nft-tproxy（TPROXY 必需）；不含 kmod-nft-socket（OpenClash 用不到）。
+          if [ "${ENABLE_OPENCLASH}" = "true" ]; then
+            OC_PKGS="luci-app-openclash luci-compat kmod-inet-diag kmod-nft-tproxy dnsmasq_full_nftset ip-full bash ruby ruby-yaml ca-bundle kmod-tun unzip"
+            for p in $OC_PKGS; do echo "CONFIG_PACKAGE_${p}=y" >> .config; done
+            echo "已注入 OpenClash 配置块"
+          fi
+
+          # 运行期软件源（路由器 apk update 用的就是它，与 feeds.conf 无关）。
+          # VERSION_NUMBER 随源码自动取：优先 .config 覆盖，其次 include/version.mk 默认。
+          VN_CFG="$(sed -n 's/^CONFIG_VERSION_NUMBER="\([^"]*\)"$/\1/p' .config | head -1 || true)"
+          VN_DEF="$(grep '^VERSION_NUMBER:=$(if $(VERSION_NUMBER)' include/version.mk | sed -E 's/.*,([A-Za-z0-9._-]+)\)/\1/' | head -1 || true)"
+          VERSION_NUMBER="${VN_CFG:-$VN_DEF}"
+          echo "VERSION_NUMBER=${VERSION_NUMBER}" >> "$GITHUB_ENV"
+          if [ -z "${VERSION_NUMBER}" ]; then
+            echo "::warning::未能从源码解析出 VERSION_NUMBER，跳过源拼接（固件将沿用 version.mk 默认）"
+          fi
+          if [ -n "${ROUTER_MIRROR}" ] && [ -n "${VERSION_NUMBER}" ]; then
+            case "${ROUTER_MIRROR}" in
+              */releases/*) VERSION_REPO="${ROUTER_MIRROR}" ;;                       # 完整仓库URL，原样用
+              *) VERSION_REPO="${ROUTER_MIRROR%/}/releases/${VERSION_NUMBER}" ;;    # 镜像根，按版本自动补
+            esac
+            REPO_VER="${VERSION_REPO#*/releases/}"; REPO_VER="${REPO_VER%%/*}"
+            [ "${REPO_VER}" = "${VERSION_NUMBER}" ] || \
+              echo "::warning::镜像版本段(${REPO_VER}) 与固件 VERSION_NUMBER(${VERSION_NUMBER}) 不一致，apk update 可能 404"
+            printf 'CONFIG_VERSION_REPO="%s"\n' "${VERSION_REPO}" >> .config
+            echo "运行期源: ${VERSION_REPO}"
+            echo "VERSION_REPO=${VERSION_REPO}" >> "$GITHUB_ENV"
+          fi
+
+          # 展开依赖
+          make defconfig
+
+          # 开关开启时，确认 OpenClash 真的被解析进来（feed 没加成功会在这里暴露）
+          if [ "${ENABLE_OPENCLASH}" = "true" ]; then
+            grep -q '^CONFIG_PACKAGE_luci-app-openclash=y$' .config || {
+              echo "::error::luci-app-openclash 未被解析：OpenClash feed 可能没加成功或该 ref 不可用"; exit 1; }
+            echo "OpenClash 已确认进入固件"
+          fi
+          # 运行期源覆盖应保留下来
+          if [ -n "${ROUTER_MIRROR}" ] && [ -n "${VERSION_NUMBER}" ]; then
+            grep -q '^CONFIG_VERSION_REPO=' .config || echo "::warning::CONFIG_VERSION_REPO 未出现在 .config，运行期源可能未生效"
+          fi
+
+          cp .config "${GITHUB_WORKSPACE}/config.final"
+          echo "最终 .config: $(wc -l < .config) 行"
+
+      - name: rootfs 覆盖层（首启默认值）
+        run: |
+          mkdir -p openwrt/files/etc/uci-defaults
+          cat > openwrt/files/etc/uci-defaults/99-initial-setup << 'SCRIPT'
+          #!/bin/sh
+          # 首启默认值：语言 / 主题 / 主机名 / 时区 / LAN IP（仅 uci set，不覆盖整份 network）
+          uci -q set luci.main.lang='zh_cn'
+          uci -q set luci.main.mediaurlbase='/luci-static/argon'
+          uci -q commit luci
+          uci -q set system.@system[0].hostname='RAX3000M'
+          uci -q set system.@system[0].timezone='CST-8'
+          uci -q set system.@system[0].zonename='Asia/Shanghai'
+          uci -q commit system
+          # LAN 默认 IP 改为 192.168.3.1（只改这一行，别覆盖整份 network，
+          #   否则 MT7981 的 DSA/交换机/VLAN 定义会被破坏）。
+          # 默认 DHCP 池用的是相对起始值(start '100')，会随网段自动变成
+          #   192.168.3.100 起，一般无需再动 /etc/config/dhcp。
+          uci -q set network.lan.ipaddr='192.168.3.1'
+          uci -q set network.lan.netmask='255.255.255.0'
+          uci -q commit network
+          exit 0
+          SCRIPT
+          chmod +x openwrt/files/etc/uci-defaults/99-initial-setup
+          echo "覆盖层文件:"
+          find openwrt/files -type f
+
+      - name: 下载源码包
+        run: |
+          set -uo pipefail
+          cd openwrt
+          for i in 1 2 3; do
+            echo "--- make download #${i} ---"
+            if make -j"$(nproc)" download; then exit 0; fi
+            sleep 15
+          done
+          echo "::error::源码下载失败"
+          exit 1
+
+      - name: 编译固件
+        run: |
+          set -euo pipefail
+          cd openwrt
+          if [ "${VERBOSE}" = "true" ]; then
+            make -j1 V=s 2>&1 | tee build.log
+          else
+            make -j"$(nproc)" 2>&1 | tee build.log
+          fi
+
+      - name: 校验产物
+        run: |
+          set -euo pipefail
+          cd openwrt
+          OUT=bin/targets/mediatek/filogic
+          if [ ! -d "$OUT" ]; then
+            echo "::error::产物目录不存在"
+            exit 1
+          fi
+          echo "=== 镜像 ==="
+          ls -lh "$OUT"/*"${DEVICE}"* 2>/dev/null || { echo "::error::没有 ${DEVICE} 镜像"; exit 1; }
+          # manifest 快速检查（targets 构建通常必有；缺失只告警不终止）
+          MANIFEST=$(ls "$OUT"/*.manifest 2>/dev/null | head -n1 || true)
+          if [ -n "$MANIFEST" ]; then
+            echo "=== manifest: $(wc -l < "$MANIFEST") 个包 ==="
+          else
+            echo "::warning::未找到 .manifest，跳过包数校验"
+          fi
+
+      - name: 收集产物
+        run: |
+          cd openwrt
+          OUT=bin/targets/mediatek/filogic
+          mkdir -p ../dist
+          cp "$OUT"/*"${DEVICE}"* ../dist/ 2>/dev/null || true
+          cp "$OUT"/*.manifest ../dist/ 2>/dev/null || true
+          cp "$OUT"/sha256sums ../dist/ 2>/dev/null || true
+          cp "${GITHUB_WORKSPACE}/config.final" ../dist/ 2>/dev/null || true
+
+      - name: 上传 Artifacts
+        uses: actions/upload-artifact@v6
+        with:
+          name: rax3000m-${{ github.run_number }}
+          path: dist/
+          retention-days: 30
+
+      - name: 失败时上传日志
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: build-log-${{ github.run_number }}
+          path: openwrt/build.log
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: 发布 Release
+        if: success() && (github.event_name == 'push' || github.event.inputs.release == 'true')
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || format('build-{0}', github.run_number) }}
+          name: "RAX3000M Build #${{ github.run_number }}"
+          body: |
+            ## 构建信息
+            - 上游: `${{ env.SOURCE_REPO }}` @ `${{ env.SOURCE_BRANCH }}` (${{ env.COMMIT }})
+            - 设备: `${{ env.DEVICE }}`
+            - 增量配置: `${{ env.CONFIG_FILE }}`
+            - **默认 LAN IP: `192.168.3.1`**（刷完后浏览器访问 http://192.168.3.1）
+            - OpenClash: ${{ env.ENABLE_OPENCLASH == 'true' && '已集成' || '未集成' }}
+            - 固件版本 (VERSION_NUMBER，取自源码): `${{ env.VERSION_NUMBER }}`
+            - 运行期软件源: `${{ env.VERSION_REPO || '官方默认 (downloads.immortalwrt.org)' }}`
+            - 时间: ${{ github.event.head_commit.timestamp || '手动触发' }}
+          files: |
+            dist/*
+          fail_on_unmatched_files: false
