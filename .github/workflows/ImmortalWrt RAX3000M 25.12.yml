@@ -25,16 +25,12 @@ on:
         description: '增量配置文件（仓库内相对路径）'
         required: true
         default: 'configs/rax3000m-25.12.config'
-      extra_packages:
-        description: '临时追加包（空格分隔，不写回配置文件）'
-        required: false
-        default: ''
       openclash:
         description: '一键集成 OpenClash（自动添加 vernesong/OpenClash feed 并注入依赖）'
         type: boolean
         default: false
       router_mirror:
-        description: '运行期软件源【镜像根】，留版本由工作流按真实 VERSION_NUMBER 自动补 /releases/<版本>。默认清华；官方填 https://downloads.immortalwrt.org 。也可直接填含 /releases/ 的完整仓库URL(会校验版本是否一致)'
+        description: '运行期软件源，默认清华；官方填 https://downloads.immortalwrt.org '
         required: false
         default: 'https://mirrors.tuna.tsinghua.edu.cn/immortalwrt'
       verbose:
@@ -64,7 +60,6 @@ env:
   DEVICE: cmcc_rax3000m
   BASE_DEFCONFIG: defconfig/mt7981-ax3000.config
   CONFIG_FILE: ${{ github.event.inputs.config_file || 'configs/rax3000m-25.12.config' }}
-  EXTRA_PACKAGES: ${{ github.event.inputs.extra_packages || '' }}
   ENABLE_OPENCLASH: ${{ github.event.inputs.openclash || 'false' }}
   ROUTER_MIRROR: ${{ github.event.inputs.router_mirror || 'https://mirrors.tuna.tsinghua.edu.cn/immortalwrt' }}
   OPENCLASH_FEED: 'src-git openclash https://github.com/vernesong/OpenClash.git;master'
@@ -142,13 +137,6 @@ jobs:
 
           # 叠加增量配置
           cat "$CFG" >> .config
-
-          # 追加临时包
-          if [ -n "${EXTRA_PACKAGES}" ]; then
-            for p in ${EXTRA_PACKAGES}; do
-              echo "CONFIG_PACKAGE_${p}=y" >> .config
-            done
-          fi
 
           # 一键 OpenClash：注入本体 + 依赖（依据 OpenClash Makefile 与 init 源码核查）。
           #   含 kmod-nft-tproxy（TPROXY 必需）；不含 kmod-nft-socket（OpenClash 用不到）。
