@@ -4,7 +4,7 @@
 #  方式: 增量配置（上游 defconfig + 本仓库 config 叠加）
 #
 #  使用步骤:
-#    1. 把增量配置放到仓库 configs/rax3000m.config（同目录自带一份带注释模板）
+#    1. 把增量配置放到仓库 configs/rax3000m-25.12.config（同目录自带一份带注释模板）
 #    2. 手动触发本 Actions，或等待每周六 03:00（北京时间）自动编译
 #    3. 产物在 Releases / Artifacts 中下载
 #
@@ -30,19 +30,14 @@ on:
         type: boolean
         default: false
       router_mirror:
-        description: '运行期软件源，默认清华；官方填 https://downloads.immortalwrt.org '
+        description: '软件源：默认清华源；官方填： https://downloads.immortalwrt.org '
         required: false
         default: 'https://mirrors.tuna.tsinghua.edu.cn/immortalwrt'
-      verbose:
-        description: '详细日志 (V=s，排错用，更慢)'
-        type: boolean
-        default: false
       release:
         description: '构建成功后发布 Release'
         type: boolean
         default: true
   schedule:
-    # GitHub Actions cron 强制按 UTC 运行（忽略 env.TZ）。
     # 北京时间每周六 03:00 = UTC 每周五 19:00。
     - cron: '0 19 * * 5'
 
@@ -63,7 +58,8 @@ env:
   ENABLE_OPENCLASH: ${{ github.event.inputs.openclash || 'false' }}
   ROUTER_MIRROR: ${{ github.event.inputs.router_mirror || 'https://mirrors.tuna.tsinghua.edu.cn/immortalwrt' }}
   OPENCLASH_FEED: 'src-git openclash https://github.com/vernesong/OpenClash.git;master'
-  VERBOSE: ${{ github.event.inputs.verbose || 'false' }}
+  CCACHE_DIR: $HOME/.ccache
+  CCACHE_MAXSIZE: 5G
   TZ: Asia/Shanghai
 
 jobs:
@@ -103,6 +99,30 @@ jobs:
           echo "COMMIT=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
           echo "上游: $(git log -1 --pretty='%h %s')"
 
+      - name: 恢复 ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ env.SOURCE_BRANCH }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ env.SOURCE_BRANCH }}-
+
+      - name: 恢复源码下载缓存 dl
+        uses: actions/cache@v4
+        with:
+          path: openwrt/dl
+          key: dl-${{ env.SOURCE_BRANCH }}-${{ github.run_id }}
+          restore-keys: |
+            dl-${{ env.SOURCE_BRANCH }}-
+
+      - name: 配置 ccache 容量
+        run: |
+          ccache --max-size="${CCACHE_MAXSIZE}" || true
+          ccache --set-config=sloppiness=include_file,locale,file_stat_matches || true
+          ccache --set-config=run_clear_inactive=no || true
+          ccache -s || true            # 恢复后历史累计（仅看日志）
+          ccache -z || true            # 清零：使编译后的统计只反映本次构建
+
       - name: 更新 feeds
         run: |
           cd openwrt
@@ -141,7 +161,7 @@ jobs:
           # 一键 OpenClash：注入本体 + 依赖（依据 OpenClash Makefile 与 init 源码核查）。
           #   含 kmod-nft-tproxy（TPROXY 必需）；不含 kmod-nft-socket（OpenClash 用不到）。
           if [ "${ENABLE_OPENCLASH}" = "true" ]; then
-            OC_PKGS="luci-app-openclash luci-compat kmod-inet-diag kmod-nft-tproxy dnsmasq_full_nftset ip-full bash ruby ruby-yaml ca-bundle kmod-tun unzip"
+            OC_PKGS="luci-app-openclash luci-compat kmod-inet-diag kmod-nft-tproxy dnsmasq-full ip-full bash ruby ruby-yaml ca-bundle kmod-tun unzip"
             for p in $OC_PKGS; do echo "CONFIG_PACKAGE_${p}=y" >> .config; done
             echo "已注入 OpenClash 配置块"
           fi
@@ -163,24 +183,43 @@ jobs:
             REPO_VER="${VERSION_REPO#*/releases/}"; REPO_VER="${REPO_VER%%/*}"
             [ "${REPO_VER}" = "${VERSION_NUMBER}" ] || \
               echo "::warning::镜像版本段(${REPO_VER}) 与固件 VERSION_NUMBER(${VERSION_NUMBER}) 不一致，apk update 可能 404"
+            # VERSION_* 被包在 if CONFIG_VERSIONOPT 里，不开启则 make defconfig 会整块丢弃这些行
+            printf 'CONFIG_VERSIONOPT=y\n' >> .config
             printf 'CONFIG_VERSION_REPO="%s"\n' "${VERSION_REPO}" >> .config
             echo "运行期源: ${VERSION_REPO}"
             echo "VERSION_REPO=${VERSION_REPO}" >> "$GITHUB_ENV"
           fi
 
+          # 启用 ccache：注意 CONFIG_CCACHE 位于 if DEVEL 块内，必须同时开 DEVEL，
+          # 否则 make defconfig 会整块丢弃（与 VERSIONOPT/VERSION_REPO 同类门控问题）。
+          printf 'CONFIG_DEVEL=y\nCONFIG_CCACHE=y\nCONFIG_CCACHE_DIR="%s"\n' "$HOME/.ccache" >> .config
+
           # 展开依赖
           make defconfig
 
-          # 开关开启时，确认 OpenClash 真的被解析进来（feed 没加成功会在这里暴露）
+          # 开关开启时，校验关键依赖是否真的被解析进 .config（feed/依赖没成功会在这里暴露）
+          #   仅校验「确定必需且包名稳定」的核心项，任一缺失即硬失败；
+          #   ruby 等版本相关项走软告警，避免误杀正常构建。
           if [ "${ENABLE_OPENCLASH}" = "true" ]; then
-            grep -q '^CONFIG_PACKAGE_luci-app-openclash=y$' .config || {
-              echo "::error::luci-app-openclash 未被解析：OpenClash feed 可能没加成功或该 ref 不可用"; exit 1; }
-            echo "OpenClash 已确认进入固件"
+            OC_REQUIRED="luci-app-openclash dnsmasq-full kmod-nft-tproxy kmod-tun ip-full bash ca-bundle unzip luci-compat kmod-inet-diag ruby-yaml"
+            OC_MISSING=""
+            for s in $OC_REQUIRED; do
+              grep -q "^CONFIG_PACKAGE_${s}=y$" .config || OC_MISSING="${OC_MISSING} ${s}"
+            done
+            if [ -n "${OC_MISSING}" ]; then
+              echo "::error::OpenClash 关键依赖缺失:${OC_MISSING}（feed 未加成功或包名/依赖不可用）"
+              exit 1
+            fi
+            grep -q '^CONFIG_PACKAGE_ruby=y$' .config || \
+              echo "::warning::ruby 未解析进固件（部分 OpenClash 脚本会用到，确认是否必需）"
+            echo "OpenClash 关键依赖已全部进入固件"
           fi
           # 运行期源覆盖应保留下来
           if [ -n "${ROUTER_MIRROR}" ] && [ -n "${VERSION_NUMBER}" ]; then
             grep -q '^CONFIG_VERSION_REPO=' .config || echo "::warning::CONFIG_VERSION_REPO 未出现在 .config，运行期源可能未生效"
           fi
+          # ccache 生效性校验：若 DEVEL 门控没生效，CONFIG_CCACHE 会被 defconfig 丢弃
+          grep -q '^CONFIG_CCACHE=y$' .config || echo "::warning::CONFIG_CCACHE 未出现在 .config，本次编译可能没用上 ccache"
 
           cp .config "${GITHUB_WORKSPACE}/config.final"
           echo "最终 .config: $(wc -l < .config) 行"
@@ -227,11 +266,18 @@ jobs:
         run: |
           set -euo pipefail
           cd openwrt
-          if [ "${VERBOSE}" = "true" ]; then
-            make -j1 V=s 2>&1 | tee build.log
-          else
-            make -j"$(nproc)" 2>&1 | tee build.log
-          fi
+          make -j"$(nproc)" 2>&1 | tee build.log
+
+      - name: ccache 命中率写入 Summary
+        if: always()
+        run: |
+          {
+            echo "## 🧊 ccache 本次构建命中情况"
+            echo ""
+            echo '```text'
+            ccache --show-stats 2>&1 || ccache -s 2>&1 || echo "ccache 统计不可用（可能未启用）"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: 校验产物
         run: |
@@ -257,7 +303,13 @@ jobs:
           cd openwrt
           OUT=bin/targets/mediatek/filogic
           mkdir -p ../dist
-          cp "$OUT"/*"${DEVICE}"* ../dist/ 2>/dev/null || true
+          # 收集该机型镜像，排除 emmc 变体（RAX3000M 为 NAND，emmc 的 gpt/preloader/bl31-uboot 用不到）
+          for f in "$OUT"/*"${DEVICE}"*; do
+            case "$(basename "$f")" in
+              *-emmc-*) continue ;;
+            esac
+            cp "$f" ../dist/
+          done
           cp "$OUT"/*.manifest ../dist/ 2>/dev/null || true
           cp "$OUT"/sha256sums ../dist/ 2>/dev/null || true
           cp "${GITHUB_WORKSPACE}/config.final" ../dist/ 2>/dev/null || true
@@ -289,10 +341,9 @@ jobs:
             - 上游: `${{ env.SOURCE_REPO }}` @ `${{ env.SOURCE_BRANCH }}` (${{ env.COMMIT }})
             - 设备: `${{ env.DEVICE }}`
             - 增量配置: `${{ env.CONFIG_FILE }}`
-            - **默认 LAN IP: `192.168.3.1`**（刷完后浏览器访问 http://192.168.3.1）
+            - **默认 LAN IP: `192.168.3.1`**
             - OpenClash: ${{ env.ENABLE_OPENCLASH == 'true' && '已集成' || '未集成' }}
-            - 固件版本 (VERSION_NUMBER，取自源码): `${{ env.VERSION_NUMBER }}`
-            - 运行期软件源: `${{ env.VERSION_REPO || '官方默认 (downloads.immortalwrt.org)' }}`
+            - 固件版本: ${{ env.VERSION_NUMBER }}
             - 时间: ${{ github.event.head_commit.timestamp || '手动触发' }}
           files: |
             dist/*
