@@ -5,7 +5,7 @@
 #
 #  使用步骤:
 #    1. 把增量配置放到仓库 configs/rax3000m.config（同目录自带一份带注释模板）
-#    2. 推送到 GitHub，手动触发本 Actions（或打 tag）
+#    2. 手动触发本 Actions，或等待每周六 03:00（北京时间）自动编译
 #    3. 产物在 Releases / Artifacts 中下载
 #
 #  注意: 上游 defconfig/mt7981-ax3000.config 已含全部 MTK 无线符号，
@@ -45,8 +45,10 @@ on:
         description: '构建成功后发布 Release'
         type: boolean
         default: true
-  push:
-    tags: ['v*']
+  schedule:
+    # GitHub Actions cron 强制按 UTC 运行（忽略 env.TZ）。
+    # 北京时间每周六 03:00 = UTC 每周五 19:00。
+    - cron: '0 19 * * 5'
 
 permissions:
   contents: write
@@ -61,7 +63,7 @@ env:
   SOURCE_BRANCH: ${{ github.event.inputs.branch || '25.12' }}
   DEVICE: cmcc_rax3000m
   BASE_DEFCONFIG: defconfig/mt7981-ax3000.config
-  CONFIG_FILE: ${{ github.event.inputs.config_file || 'configs/rax3000m.config' }}
+  CONFIG_FILE: ${{ github.event.inputs.config_file || 'configs/rax3000m-25.12.config' }}
   EXTRA_PACKAGES: ${{ github.event.inputs.extra_packages || '' }}
   ENABLE_OPENCLASH: ${{ github.event.inputs.openclash || 'false' }}
   ROUTER_MIRROR: ${{ github.event.inputs.router_mirror || 'https://mirrors.tuna.tsinghua.edu.cn/immortalwrt' }}
@@ -289,7 +291,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: 发布 Release
-        if: success() && (github.event_name == 'push' || github.event.inputs.release == 'true')
+        if: success() && (github.event_name == 'schedule' || github.event.inputs.release == 'true')
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.ref_type == 'tag' && github.ref_name || format('build-{0}', github.run_number) }}
