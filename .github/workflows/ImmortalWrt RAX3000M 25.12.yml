@@ -24,7 +24,7 @@ on:
       config_file:
         description: '增量配置文件（仓库内相对路径）'
         required: true
-        default: 'configs/rax3000m.config'
+        default: 'configs/rax3000m-25.12.config'
       extra_packages:
         description: '临时追加包（空格分隔，不写回配置文件）'
         required: false
