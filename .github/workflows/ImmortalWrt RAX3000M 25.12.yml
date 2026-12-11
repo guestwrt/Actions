@@ -220,31 +220,46 @@ jobs:
           cp .config "${GITHUB_WORKSPACE}/config.final"
           echo "最终 .config: $(wc -l < .config) 行"
 
-      - name: rootfs 覆盖层（首启默认值）
+      - name: 修改首启默认值（改源码 config_generate）
         run: |
-          mkdir -p openwrt/files/etc/uci-defaults
-          cat > openwrt/files/etc/uci-defaults/99-initial-setup << 'SCRIPT'
-          #!/bin/sh
-          # 首启默认值：语言 / 主题 / 主机名 / 时区 / LAN IP（仅 uci set，不覆盖整份 network）
-          uci -q set luci.main.lang='zh_cn'
-          uci -q set luci.main.mediaurlbase='/luci-static/argon'
-          uci -q commit luci
-          uci -q set system.@system[0].hostname='RAX3000M'
-          uci -q set system.@system[0].timezone='CST-8'
-          uci -q set system.@system[0].zonename='Asia/Shanghai'
-          uci -q commit system
-          # LAN 默认 IP 改为 192.168.3.1（只改这一行，别覆盖整份 network，
-          #   否则 MT7981 的 DSA/交换机/VLAN 定义会被破坏）。
-          # 默认 DHCP 池用的是相对起始值(start '100')，会随网段自动变成
-          #   192.168.3.100 起，一般无需再动 /etc/config/dhcp。
-          uci -q set network.lan.ipaddr='192.168.3.1'
-          uci -q set network.lan.netmask='255.255.255.0'
-          uci -q commit network
-          exit 0
-          SCRIPT
-          chmod +x openwrt/files/etc/uci-defaults/99-initial-setup
-          echo "覆盖层文件:"
-          find openwrt/files -type f
+          set -euo pipefail
+          CG=""
+          for p in \
+            openwrt/package/base-files/files/bin/config_generate \
+            openwrt/package/base-files/config_generate; do
+            if [ -f "$p" ]; then CG="$p"; break; fi
+          done
+          if [ -z "$CG" ]; then
+            CG="$(find openwrt/package/base-files -type f -name config_generate 2>/dev/null | head -n1 || true)"
+          fi
+          if [ -z "$CG" ] || [ ! -f "$CG" ]; then
+            echo "::error::在 package/base-files 下找不到 config_generate，上游结构可能变了"
+            exit 1
+          fi
+          echo "定位到 config_generate: $CG"
+
+          # 值无关替换：按「选项名 + 等号」锚定，只改右边引号内的值，
+          # 因此不依赖上游默认值具体写法（hostname 是否为 ImmortalWrt、
+          # timezone 是否为 GMT0/UTC 都不影响）。
+          sed -i "s/hostname='[^']*'/hostname='RAX3000M'/g" "$CG"
+          sed -i "s/timezone='[^']*'/timezone='CST-8'/g" "$CG"
+          sed -i "s/zonename='[^']*'/zonename='Asia\/Shanghai'/g" "$CG"
+
+          # LAN IP：精确只命中 lan) 分支的 192.168.1.1（其它接口是算术式
+          # 192.168.$((...)) 字面量不同，不会被误伤；wan/dhcp 也不受影响）
+          if grep -q '192\.168\.1\.1' "$CG"; then
+            sed -i 's/192\.168\.1\.1/192.168.3.1/g' "$CG"
+          else
+            echo "::error::$CG 里没找到 lan 默认 IP 192.168.1.1，LAN IP 需另行处理"
+            exit 1
+          fi
+
+          echo "==== 改后关键行（应无 ImmortalWrt / GMT0 / UTC / 192.168.1.1 残留）===="
+          grep -nE "hostname=|timezone=|zonename=|192\.168\.[0-9]|ipaddr" "$CG" || true
+          grep -q "hostname='RAX3000M'" "$CG" \
+            && grep -q "timezone='CST-8'" "$CG" \
+            && grep -q "192\.168\.3\.1" "$CG" \
+            || { echo "::error::改后自检未通过，请核对上面关键行"; exit 1; }
 
       - name: 下载源码包
         run: |
