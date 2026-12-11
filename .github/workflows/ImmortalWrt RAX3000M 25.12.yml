@@ -35,7 +35,7 @@ on:
         default: true
   schedule:
     # 北京时间每周六 03:00 = UTC 每周五 19:00。
-    - cron: '0 19 * * 5'
+    - cron: '23 19 * * 5'
 
 permissions:
   contents: write
