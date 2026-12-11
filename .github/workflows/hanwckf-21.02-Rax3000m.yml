@@ -37,6 +37,13 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 350
 
+    # 显式用 shell: bash —— Actions 默认（未指定 shell）是 `bash -e`，不带
+    # pipefail，会把 `cmd | tee` 里 cmd 的失败吞掉；指定后是 `-eo pipefail`，
+    # 管道中任一环节失败都会正确反映到步骤返回值。
+    defaults:
+      run:
+        shell: bash
+
     steps:
     - name: 检出仓库（带 configs/）
       uses: actions/checkout@v6
@@ -86,16 +93,20 @@ jobs:
         ./scripts/feeds update -a
         ./scripts/feeds install -a
 
-    # 通过 uci-defaults 脚本把 LAN 默认 IP 改为 192.168.3.1（首次开机生效）
-    - name: 写入默认 IP 配置
+    - name: 修改默认 LAN IP（改源码）
       run: |
-        mkdir -p openwrt/files/etc/uci-defaults
-        cat > openwrt/files/etc/uci-defaults/99-lan-ip <<'EOF'
-        #!/bin/sh
-        uci set network.lan.ipaddr='192.168.3.1'
-        uci commit network
-        EOF
-        ls -l openwrt/files/etc/uci-defaults/
+        CG="openwrt/package/base-files/files/bin/config_generate"
+        if [ ! -f "$CG" ]; then
+          echo "::error::找不到 $CG，上游结构可能变了"
+          exit 1
+        fi
+        if ! grep -q '192\.168\.1\.1' "$CG"; then
+          echo "::error::$CG 里没找到默认的 192.168.1.1，请手动核对 LAN IP 生成逻辑"
+          exit 1
+        fi
+        sed -i 's/192\.168\.1\.1/192.168.3.1/' "$CG"
+        echo "==== 改后 ===="
+        grep -n 'ipaddr:-' "$CG"
 
     - name: 合并配置（上游 defconfig + 增量）
       run: |
@@ -147,6 +158,9 @@ jobs:
     - name: 多线程编译
       working-directory: ./openwrt
       run: |
+        # 双保险：job 已设 shell: bash 带 pipefail，这里再显式开一次，
+        # 确保 make 失败能被 `if !` 捕获（否则管道只认 tee 的返回值）
+        set -o pipefail
         # 并行失败时降级单线程 + 详细日志重来一次，方便定位是哪个包挂了
         if ! make -j"$(nproc)" 2>&1 | tee build.log; then
           echo "::warning::并行编译失败，改用 -j1 V=s 重试以获取可读日志"
