@@ -137,6 +137,11 @@ jobs:
           echo "UPSTREAM_FULL=$(git rev-parse HEAD)" >> "$GITHUB_ENV"   # 完整 sha，供定时去重比对
           echo "上游: $(git log -1 --pretty='%h %s')"
 
+          # 克隆 luci-app-adguardhome-lite 并提取插件目录到 package/
+          git clone --depth 1 https://github.com/Ozero-top/luci-app-adguardhome-lite.git /tmp/agh-lite
+          cp -r /tmp/agh-lite/src/luci-app-adguardhome-lite package/
+          rm -rf /tmp/agh-lite
+
       - name: 恢复源码下载缓存 dl
         uses: actions/cache@v5
         with:
