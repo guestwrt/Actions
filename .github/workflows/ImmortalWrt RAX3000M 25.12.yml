@@ -56,7 +56,51 @@ env:
   TZ: Asia/Shanghai
 
 jobs:
+  check:
+    # 门控 job：定时比对上游 HEAD，无变动则跳过编译；手动一律放行（不检测）
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    outputs:
+      should_build: ${{ steps.decide.outputs.should_build }}
+    steps:
+      - name: 判定是否需要编译
+        id: decide
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SOURCE_REPO: chasey-dev/immortalwrt-mt798x-rebase
+          SOURCE_BRANCH: ${{ github.event.inputs.branch || '25.12' }}
+        run: |
+          set -uo pipefail
+          if [ "${{ github.event_name }}" != "schedule" ]; then
+            echo "手动触发 → 不检测，直接编译"
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          HEAD="$(git ls-remote "https://github.com/${SOURCE_REPO}.git" "refs/heads/${SOURCE_BRANCH}" | awk '{print $1}' || true)"
+          if [ -z "$HEAD" ]; then
+            echo "::warning::无法获取上游 ${SOURCE_BRANCH} 的 HEAD，本次照常编译"
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "上游 HEAD: ${HEAD}"
+          TAG="$(gh release list --limit 100 --json tagName -q '.[].tagName' 2>/dev/null | grep -E '^build-' | head -1 || true)"
+          LAST=""
+          if [ -n "${TAG:-}" ]; then
+            LAST="$(gh release view "${TAG}" --json body -q '.body' 2>/dev/null | grep -oE '[0-9a-f]{40}' | head -1 || true)"
+          fi
+          if [ -n "${LAST:-}" ] && [ "$HEAD" = "$LAST" ]; then
+            echo "上游无变动（${HEAD}，基线来自 ${TAG}）→ 本次不编译"
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "上游已更新（${LAST:-无记录} → ${HEAD}）→ 编译"
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 360
 
@@ -90,6 +134,7 @@ jobs:
             "https://github.com/${SOURCE_REPO}.git" openwrt
           cd openwrt
           echo "COMMIT=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          echo "UPSTREAM_FULL=$(git rev-parse HEAD)" >> "$GITHUB_ENV"   # 完整 sha，供定时去重比对
           echo "上游: $(git log -1 --pretty='%h %s')"
 
       - name: 恢复源码下载缓存 dl
@@ -262,7 +307,7 @@ jobs:
           retention-days: 30
 
       - name: 失败时上传日志
-        if: failure()
+        if: ${{ !cancelled() && failure() }}
         uses: actions/upload-artifact@v6
         with:
           name: build-log-${{ github.run_number }}
@@ -279,6 +324,7 @@ jobs:
           body: |
             ## 构建信息
             - 上游: `${{ env.SOURCE_REPO }}` @ `${{ env.SOURCE_BRANCH }}` (${{ env.COMMIT }})
+            - 上游 commit: `${{ env.UPSTREAM_FULL }}`
             - 设备: `${{ env.DEVICE }}`
             - 增量配置: `${{ env.CONFIG_FILE }}`
             - **默认 LAN IP: `192.168.3.1`**
@@ -288,3 +334,19 @@ jobs:
           files: |
             dist/*
           fail_on_unmatched_files: false
+
+      - name: 清理旧 Release（仅保留最新一条）
+        # 与发布同步触发；删比本次旧的 build-*（含 tag），保留 cur 作去重基线
+        if: success() && (github.event_name == 'schedule' || github.event.inputs.release == 'true')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -uo pipefail
+          cur="build-${{ github.run_number }}"
+          echo "保留: ${cur}，删除其余 build-*"
+          gh release list --limit 100 --json tagName -q '.[].tagName' 2>/dev/null \
+            | grep -E '^build-' | grep -vx "$cur" \
+            | while read -r t; do
+                echo "删除旧 Release: $t"
+                gh release delete "$t" --cleanup-tag --yes 2>/dev/null || true
+              done || true
