@@ -137,11 +137,7 @@ jobs:
           echo "UPSTREAM_FULL=$(git rev-parse HEAD)" >> "$GITHUB_ENV"   # 完整 sha，供定时去重比对
           echo "上游: $(git log -1 --pretty='%h %s')"
 
-          # 克隆 luci-app-adguardhome-lite 并提取插件目录到 package/
-          git clone --depth 1 https://github.com/Ozero-top/luci-app-adguardhome-lite.git /tmp/agh-lite
-          cp -r /tmp/agh-lite/src/luci-app-adguardhome-lite package/
-          rm -rf /tmp/agh-lite
-          # 导入签名公钥，让 apk 信任该源
+          # 导入luci-app-adguardhome-lite签名公钥，让 apk 信任该源
           mkdir -p files/etc/apk/keys && curl -fsSL https://agh.ten-zero.xyz/agh-apk.pem -o files/etc/apk/keys/agh-apk.pem
 
       - name: 恢复源码下载缓存 dl
